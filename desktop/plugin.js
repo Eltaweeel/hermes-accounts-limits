@@ -1,0 +1,1100 @@
+import {
+  host, atom, useValue, useQuery, useMutation, useQueryClient,
+  ROUTES_AREA, SIDEBAR_NAV_AREA, STATUSBAR_AREAS, PALETTE_AREA,
+  COMPOSER_AREAS, SESSION_ROW_AREAS,
+  DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger
+} from '@hermes/plugin-sdk';
+import { useState } from 'react';
+import { jsx, jsxs } from 'react/jsx-runtime';
+
+const PATH = '/accounts-limits';
+const MODES = ['a_first', 'b_first', 'pool_ab', 'pool_ba'];
+const EFFECT = 'New credential selections only; existing requests are not rebound.';
+const sectionStyle = { border: '1px solid var(--ui-stroke-secondary)', borderRadius: 8, padding: 16 };
+const muted = { color: 'var(--ui-text-secondary)' };
+const buttonStyle = { border: '1px solid var(--ui-stroke-secondary)', borderRadius: 6,
+  padding: '6px 12px', color: 'var(--ui-text-secondary)', background: 'var(--ui-bg-secondary)', cursor: 'pointer' };
+
+export function modeLabel(mode) {
+  const known = {
+    a_first: 'A first', b_first: 'B first', pool_ab: 'Pool A→B (70/30)',
+    pool_ba: 'Pool B→A (70/30)', single: 'Single account', none: 'No accounts linked'
+  };
+  if (known[mode]) return known[mode];
+  if (typeof mode === 'string') {
+    const firstMatch = mode.match(/^([a-z])_first$/i);
+    if (firstMatch) return `${firstMatch[1].toUpperCase()} first`;
+    const poolMatch = mode.match(/^pool_([a-z])$/i);
+    if (poolMatch) return `Pool ${poolMatch[1].toUpperCase()} primary (70/30)`;
+  }
+  return 'Other / unrecognized configuration';
+}
+export function inferProviderFromModel(model, providers, explicitProvider = '') {
+  if (!Array.isArray(providers) || !providers.length) return null;
+  const has = id => providers.some(p => p.provider === id);
+  const exp = String(explicitProvider ?? '').trim();
+  if (exp) {
+    if (has(exp)) return exp;
+    const ci = providers.find(p => String(p.provider || '').toLowerCase() === exp.toLowerCase());
+    if (ci) return ci.provider;
+  }
+  const m = String(model ?? '').trim().toLowerCase();
+  if (m) {
+    if (m.includes('claude') && has('claude-subscription-directsdk-experimental')) return 'claude-subscription-directsdk-experimental';
+    if (/(gemini|antigravity)/i.test(m) && has('antigravity-subscription-directsdk')) return 'antigravity-subscription-directsdk';
+    if (/(gpt|codex|^o[134](?:[-.]|$))/i.test(m) && has('openai-codex')) return 'openai-codex';
+    const prefix = providers.find(p => m.startsWith(`${String(p.provider || '').toLowerCase()}/`));
+    if (prefix) return prefix.provider;
+  }
+  return providers.length === 1 ? providers[0].provider : null;
+}
+export function shortProviderTag(provider) {
+  if (provider === 'openai-codex') return 'Codex';
+  if (provider === 'antigravity-subscription-directsdk') return 'AGY';
+  if (provider === 'claude-subscription-directsdk-experimental') return 'Claude';
+  return String(provider || '').split(/[-_]/)[0] || 'Acct';
+}
+export function shortAccountBadge(provider, accountKey, runtimeInfo) {
+  const tag = shortProviderTag(provider);
+  if (runtimeInfo?.failed_over && runtimeInfo.active) {
+    return `⚡ ${tag} ${runtimeInfo.pinned ?? accountKey}→${runtimeInfo.active}`;
+  }
+  return `${tag} ${accountKey}`;
+}
+export function percent(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 100 ? value : null;
+}
+export function isStale(timestamp, maxAge, now = Date.now()) {
+  const time = typeof timestamp === 'string' ? Date.parse(timestamp) : NaN;
+  return !Number.isFinite(time) || time > now + 5000 || now - time > maxAge;
+}
+function scopeKey(scope) { return JSON.stringify([scope.connectionId, scope.profile, scope.targetProfile ?? null, scope.epoch]); }
+function queryKey(scope, kind) { return ['accounts-limits', scope.connectionId, scope.profile, scope.epoch, kind]; }
+function findRoute(scope, inventory) {
+  if (!Array.isArray(inventory) || typeof scope.profile !== 'string' || !scope.profile || typeof scope.connectionId !== 'string' || !scope.connectionId) return null;
+  const routes = inventory.filter(r => r.profile === scope.profile && r.connectionId === scope.connectionId);
+  if (routes.length !== 1) return null;
+  const target = routes[0]?.targetProfile;
+  return typeof target === 'string' && target ? routes[0] : null;
+}
+function allowed(scope) {
+  return typeof scope.profile === 'string' && Boolean(scope.profile)
+    && typeof scope.connectionId === 'string' && Boolean(scope.connectionId)
+    && typeof scope.targetProfile === 'string' && Boolean(scope.targetProfile)
+    && scope.routeVerified === true;
+}
+function current(runtime, scope) {
+  return runtime.alive && scopeKey(runtime.scope.get()) === scopeKey(scope) && allowed(scope) && allowed(runtime.scope.get());
+}
+async function verifyCurrent(runtime, scope) {
+  assertCurrent(runtime, scope);
+  const routes = await host.profileRoutes();
+  assertCurrent(runtime, scope);
+  const route = findRoute(scope, routes);
+  if (!route || route.targetProfile !== scope.targetProfile) {
+    runtime.scope.set({ ...runtime.scope.get(), routeVerified: false, targetProfile: null });
+    throw new Error('Account route changed or is no longer verified.');
+  }
+}
+function assertCurrent(runtime, scope) {
+  if (!current(runtime, scope)) throw new Error('Account scope/route changed; reopen this page.');
+}
+function validateStatus(data, expectedProfile) {
+  if (expectedProfile && data?.profile !== expectedProfile) throw new Error('Backend profile mismatch.');
+  if (typeof data?.profile !== 'string' || !data.profile || typeof data.revision !== 'string' || !data.revision || !Array.isArray(data.accounts) || !Array.isArray(data.warnings)) {
+    throw new Error('Invalid account metadata response.');
+  }
+  return data;
+}
+function blocked(scope, query) {
+  const data = query.data;
+  if (!allowed(scope)) return 'Select a connected Hermes profile/gateway to manage accounts.';
+  if (query.isError) return 'Metadata request failed. Cached data may be stale; retry before changing mode.';
+  if (!data) return 'Loading account metadata…';
+  if (data.profile !== scope.targetProfile || typeof data.revision !== 'string' || !data.revision) return 'Unverified backend profile or revision.';
+  if (!Array.isArray(data.accounts) || !Array.isArray(data.warnings)) return 'Invalid account metadata.';
+  if (data.warnings.length || data.accounts.some(a => a.unexpected)) return 'Warnings or unexpected credentials block mode changes. Resolve on the backend first.';
+  if (isStale(data.fetched_at, 45000)) return 'Metadata is stale. Wait for a successful refresh before changing mode.';
+  return '';
+}
+const USAGE_KEYS = ['A', 'B', 'claude', 'antigravity-A', 'antigravity-B'];
+const AGY_KEYS = ['A', 'B'];
+const AGY_EFFECT = 'Applies to new Antigravity workers. Running workers keep the previous login until they exit.';
+export function localTime(value) {
+  const time = typeof value === 'string' ? Date.parse(value) : NaN;
+  if (!Number.isFinite(time)) return 'Unknown';
+  try {
+    return new Intl.DateTimeFormat(undefined, { weekday: 'short', day: '2-digit', month: 'short',
+      hour: '2-digit', minute: '2-digit', hour12: false, timeZoneName: 'short' }).format(new Date(time));
+  } catch { return value; }
+}
+function isAgy(key) { return typeof key === 'string' && key.startsWith('antigravity'); }
+function validateAgy(data, expectedProfile) {
+  if ((expectedProfile && data?.profile !== expectedProfile) || typeof data?.profile !== 'string' || !data.profile || typeof data.revision !== 'string' || !data.revision || !Array.isArray(data.accounts)) {
+    throw new Error('Invalid Antigravity account response.');
+  }
+  return data;
+}
+function mergeUsage(previous, incoming) {
+  const rows = new Map((previous?.accounts ?? []).map(row => [row.key, row]));
+  for (const row of incoming.accounts) {
+    const old = rows.get(row.key);
+    if (!old || (Date.parse(row.fetched_at ?? incoming.fetched_at) || 0) >= (Date.parse(old.fetched_at) || 0)) rows.set(row.key, row);
+  }
+  return { ...previous, ...incoming, accounts: [...rows.values()] };
+}
+function isBackendNotFound(runtime, scope, query) {
+  const missingKey = runtime.backendMissing?.get?.();
+  if (missingKey && missingKey === scopeKey(scope)) return true;
+  return Boolean(query?.isError && errorStatus(query.error) === 404);
+}
+function useScopedQuery(ctx, runtime, scope, kind, { enabled = true } = {}) {
+  const interval = kind === 'usage' ? 30000 : 15000;
+  const client = useQueryClient();
+  const key = queryKey(scope, kind);
+  const missingScope = useValue(runtime.backendMissing ?? runtime.emptyAtom);
+  const backendMissing = Boolean(missingScope && missingScope === scopeKey(scope));
+  const queryEnabled = allowed(scope) && Boolean(enabled) && !backendMissing;
+  return useQuery({
+    queryKey: queryKey(scope, kind), enabled: queryEnabled, staleTime: interval,
+    refetchInterval: backendMissing ? false : interval, refetchIntervalInBackground: false,
+    refetchOnWindowFocus: false, retry: false,
+    // React Query settles the returned promise after queryFn completes; merge at
+    // that final cache-write boundary too, not only inside queryFn.
+    ...(kind === 'usage' ? { structuralSharing: mergeUsage } : {}),
+    queryFn: async () => {
+      await verifyCurrent(runtime, scope);
+      assertCurrent(runtime, scope);
+      const path = kind === 'agy' ? '/antigravity/accounts' : `/${kind}`;
+      let data;
+      try {
+        data = await ctx.rest(path, { method: 'GET', timeoutMs: kind === 'usage' ? 90000 : 30000 });
+      } catch (error) {
+        if ((kind === 'status' || kind === 'accounts') && errorStatus(error) === 404 && current(runtime, scope)) {
+          runtime.backendMissing?.set?.(scopeKey(scope));
+        }
+        throw error;
+      }
+      assertCurrent(runtime, scope);
+      if ((kind === 'status' || kind === 'accounts') && runtime.backendMissing?.get?.() === scopeKey(scope)) {
+        runtime.backendMissing.set(null);
+      }
+      if (kind === 'status') return validateStatus(data, scope.targetProfile);
+      if (kind === 'agy') return validateAgy(data, scope.targetProfile);
+      if (kind === 'accounts') {
+        if (!data || !Array.isArray(data.providers)) throw new Error('Invalid accounts catalog response.');
+        return data;
+      }
+      if (!data || !Array.isArray(data.accounts)) throw new Error('Invalid usage response.');
+      assertCurrent(runtime, scope);
+      client.setQueryData(key, previous => mergeUsage(previous, data));
+      assertCurrent(runtime, scope);
+      return client.getQueryData(key);
+    }
+  });
+}
+export function errorStatus(error) {
+  const direct = error?.status ?? error?.statusCode ?? error?.response?.status;
+  if (typeof direct === 'number' && Number.isFinite(direct)) return direct;
+  const msg = typeof error?.message === 'string' ? error.message : String(error ?? '');
+  const match = msg.match(/(?:^|[^\d])(?:HTTP\s+|status\s+)?(401|403|404|409|422|500|502|503)(?:\s*:|\b)/i);
+  return match ? Number(match[1]) : undefined;
+}
+function mutationError(error) {
+  const code = errorStatus(error);
+  if (code === 409) return 'Conflict: revision changed or unexpected credentials exist. Metadata refreshed; review and retry explicitly.';
+  if (code === 403) return 'Mode change refused: check the backend profile and connection authorization.';
+  if (code === 422) return 'Backend rejected the mode request. Refresh metadata and retry.';
+  return 'Mode change failed or could not be confirmed. Refresh metadata before retrying.';
+}
+function isValidModeSpec(mode, strategy, primary) {
+  if (strategy) return (strategy === 'fill_first' || strategy === 'round_robin') && typeof primary === 'string' && primary.length > 0;
+  return typeof mode === 'string' && (MODES.includes(mode) || /^[a-z]_first$/i.test(mode) || /^pool_[a-z]$/i.test(mode));
+}
+function useModeMutation(ctx, runtime, scope) {
+  const client = useQueryClient();
+  const key = queryKey(scope, 'status');
+  const message = text => { if (current(runtime, scope)) runtime.message.set({ key: scopeKey(scope), text }); };
+  return useMutation({
+    mutationKey: ['accounts-limits', scopeKey(scope), 'mode'], retry: false,
+    mutationFn: async ({ mode, strategy, primary, revision }) => {
+      assertCurrent(runtime, scope);
+      if (!isValidModeSpec(mode, strategy, primary)) throw new Error('Invalid mode');
+      if (runtime.pending.get()) throw new Error('A mode change is already pending');
+      const latest = client.getQueryData(key);
+      if (blocked(scope, { data: latest }) || latest.revision !== revision) throw new Error('Metadata revision changed');
+      if (latest.can_switch_mode === false || (latest.accounts?.length ?? 0) < 2) throw new Error('At least two Codex accounts are required');
+      runtime.pending.set(true);
+      try {
+        // No await between route check and ctx.rest: the SDK captures the ambient connection at invocation.
+        await verifyCurrent(runtime, scope);
+        assertCurrent(runtime, scope);
+        const body = strategy ? { strategy, primary, revision } : { mode, revision };
+        return validateStatus(await ctx.rest('/mode', { method: 'POST', body, timeoutMs: 30000 }), scope.targetProfile);
+      } finally { runtime.pending.set(false); }
+    },
+    onSuccess: async () => {
+      if (!current(runtime, scope)) return;
+      message(`Mode saved for new credential selections. ${EFFECT}`);
+      // Never overwrite a newer polling response with an older mutation envelope.
+      await client.invalidateQueries({ queryKey: key, exact: true });
+    },
+    onError: async error => {
+      if (!current(runtime, scope)) return;
+      message(mutationError(error));
+      await client.invalidateQueries({ queryKey: key, exact: true });
+    }
+  });
+}
+function useRecoverMutation(ctx, runtime, scope) {
+  const client = useQueryClient();
+  const key = queryKey(scope, 'status');
+  const message = text => { if (current(runtime, scope)) runtime.message.set({ key: scopeKey(scope), text }); };
+  return useMutation({
+    mutationKey: ['accounts-limits', scopeKey(scope), 'recover'], retry: false,
+    mutationFn: async () => {
+      assertCurrent(runtime, scope);
+      if (runtime.pending.get()) throw new Error('A change is already pending');
+      runtime.pending.set(true);
+      try {
+        await verifyCurrent(runtime, scope);
+        assertCurrent(runtime, scope);
+        return validateStatus(await ctx.rest('/recover', { method: 'POST', timeoutMs: 30000 }), scope.targetProfile);
+      } finally { runtime.pending.set(false); }
+    },
+    onSuccess: async () => {
+      if (!current(runtime, scope)) return;
+      message('Recovered previous routing priorities and cleared the pending recovery marker.');
+      await client.invalidateQueries({ queryKey: key, exact: true });
+    },
+    onError: async error => {
+      if (!current(runtime, scope)) return;
+      const code = errorStatus(error);
+      message(code === 404 ? 'No pending recovery marker found.' : 'Recovery failed; inspect accounts-limits.pending.json on the gateway host.');
+      await client.invalidateQueries({ queryKey: key, exact: true });
+    }
+  });
+}
+function agyError(error) {
+  const code = errorStatus(error);
+  if (code === 409) return 'Switch refused: workers are running, the login check failed, or accounts changed. Nothing was changed; review and retry.';
+  if (code === 403) return 'Switch refused: check the backend profile and connection authorization.';
+  if (code === 404) return 'This gateway backend does not support Antigravity account switching yet (backend upgrade needed).';
+  return 'Antigravity switch failed or could not be confirmed. Refresh before retrying.';
+}
+function useAgyMutation(ctx, runtime, scope) {
+  const client = useQueryClient();
+  const message = text => { if (current(runtime, scope)) runtime.message.set({ key: scopeKey(scope), text }); };
+  return useMutation({
+    mutationKey: ['accounts-limits', scopeKey(scope), 'agy-select'], retry: false,
+    mutationFn: async ({ account, revision, stopWorkers }) => {
+      assertCurrent(runtime, scope);
+      if (!AGY_KEYS.includes(account)) throw new Error('Invalid Antigravity account');
+      if (runtime.pending.get()) throw new Error('A change is already pending');
+      runtime.pending.set(true);
+      try {
+        await verifyCurrent(runtime, scope);
+        assertCurrent(runtime, scope);
+        return validateAgy(await ctx.rest('/antigravity/select', { method: 'POST', body: { account, revision, stop_workers: Boolean(stopWorkers) }, timeoutMs: 90000 }), scope.targetProfile);
+      } finally { runtime.pending.set(false); }
+    },
+    onSuccess: async result => {
+      if (!current(runtime, scope)) return;
+      message(`Antigravity ${result.active} is now the live account${result.stopped_workers ? ` (${result.stopped_workers} worker(s) stopped)` : ''}. ${AGY_EFFECT}`);
+      await client.invalidateQueries({ queryKey: queryKey(scope, 'agy'), exact: true });
+      await client.invalidateQueries({ queryKey: queryKey(scope, 'usage'), exact: true });
+    },
+    onError: async error => {
+      if (!current(runtime, scope)) return;
+      message(agyError(error));
+      await client.invalidateQueries({ queryKey: queryKey(scope, 'agy'), exact: true });
+    }
+  });
+}
+function useAgyModeMutation(ctx, runtime, scope) {
+  const client = useQueryClient();
+  const message = text => { if (current(runtime, scope)) runtime.message.set({ key: scopeKey(scope), text }); };
+  return useMutation({
+    mutationKey: ['accounts-limits', scopeKey(scope), 'agy-mode'], retry: false,
+    mutationFn: async ({ mode, revision, stopWorkers }) => {
+      assertCurrent(runtime, scope);
+      if (!MODES.includes(mode)) throw new Error('Invalid Antigravity mode');
+      if (runtime.pending.get()) throw new Error('A change is already pending');
+      runtime.pending.set(true);
+      try {
+        await verifyCurrent(runtime, scope);
+        assertCurrent(runtime, scope);
+        return validateAgy(await ctx.rest('/antigravity/mode', { method: 'POST', body: { mode, revision, stop_workers: Boolean(stopWorkers) }, timeoutMs: 90000 }), scope.targetProfile);
+      } finally { runtime.pending.set(false); }
+    },
+    onSuccess: async result => {
+      if (!current(runtime, scope)) return;
+      message(`Antigravity mode set to ${modeLabel(result.mode)}. ${AGY_EFFECT}`);
+      await client.invalidateQueries({ queryKey: queryKey(scope, 'agy'), exact: true });
+      if (result.live_swapped) await client.invalidateQueries({ queryKey: queryKey(scope, 'usage'), exact: true });
+    },
+    onError: async error => {
+      if (!current(runtime, scope)) return;
+      message(agyError(error));
+      await client.invalidateQueries({ queryKey: queryKey(scope, 'agy'), exact: true });
+    }
+  });
+}
+function useSessionBindingMutation(ctx, runtime, scope) {
+  const client = useQueryClient();
+  const message = text => { if (current(runtime, scope)) runtime.message.set({ key: scopeKey(scope), text }); };
+  return useMutation({
+    mutationKey: ['accounts-limits', scopeKey(scope), 'session-binding'], retry: false,
+    mutationFn: async ({ sessionId, storedSessionId, provider, account }) => {
+      assertCurrent(runtime, scope);
+      await verifyCurrent(runtime, scope);
+      assertCurrent(runtime, scope);
+      return await ctx.rest('/session-binding', {
+        method: 'POST',
+        body: {
+          session_id: sessionId || null,
+          stored_session_id: storedSessionId || null,
+          provider,
+          account: account || null
+        },
+        timeoutMs: 15000
+      });
+    },
+    onSuccess: async (_res, vars) => {
+      if (!current(runtime, scope)) return;
+      message(vars.account
+        ? `Pinned this chat to ${shortProviderTag(vars.provider)} ${vars.account} (auto-failover enabled).`
+        : `Reset this chat to Auto (${shortProviderTag(vars.provider)} pool).`);
+      await client.invalidateQueries({ queryKey: queryKey(scope, 'accounts'), exact: true });
+    },
+    onError: async () => {
+      if (!current(runtime, scope)) return;
+      message('Could not update per-chat account pin. Refresh and try again.');
+      await client.invalidateQueries({ queryKey: queryKey(scope, 'accounts'), exact: true });
+    }
+  });
+}
+const CSS = `
+.al-page{padding:28px 32px 40px;max-width:1180px;margin:0 auto;color:var(--ui-text-primary);font-size:13px;line-height:1.45;box-sizing:border-box}
+.al-page *{box-sizing:border-box}
+.al-top{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:20px}
+.al-h1{font-size:22px;font-weight:650;margin:0 0 4px;letter-spacing:-.01em}
+.al-muted{color:var(--ui-text-secondary)}
+.al-faint{color:var(--ui-text-tertiary,var(--ui-text-secondary));font-size:12px}
+.al-summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;margin-bottom:24px}
+.al-pill{border:1px solid var(--ui-stroke-secondary);border-radius:12px;padding:12px 14px;display:flex;align-items:center;gap:12px;background:var(--ui-bg-elevated,transparent)}
+.al-pill-k{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--ui-text-secondary)}
+.al-pill-v{font-weight:600;font-size:14px}
+.al-section{margin-top:28px}
+.al-section-head{display:flex;align-items:flex-end;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px}
+.al-h2{font-size:15px;font-weight:650;margin:0}
+.al-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:14px}
+.al-card{border:1px solid var(--ui-stroke-secondary);border-radius:14px;padding:16px;display:flex;flex-direction:column;gap:14px;background:var(--ui-bg-elevated,transparent);transition:border-color .15s,box-shadow .15s}
+.al-card.al-on{border-color:var(--ui-green);box-shadow:inset 0 0 0 1px var(--ui-green)}
+.al-card-head{display:flex;align-items:center;gap:12px}
+.al-avatar{width:36px;height:36px;border-radius:10px;display:grid;place-items:center;font-weight:700;font-size:15px;flex:none;border:1px solid var(--ui-stroke-secondary);color:var(--ui-text-secondary)}
+.al-on .al-avatar{color:var(--ui-green);border-color:var(--ui-green);background:color-mix(in srgb,var(--ui-green) 14%,transparent)}
+.al-title{font-weight:600;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.al-grow{flex:1;min-width:0}
+.al-badges{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end}
+.al-badge{font-size:11px;font-weight:600;padding:3px 8px;border-radius:999px;border:1px solid var(--ui-stroke-secondary);color:var(--ui-text-secondary);white-space:nowrap}
+.al-badge.al-green{color:var(--ui-green);border-color:color-mix(in srgb,var(--ui-green) 45%,transparent);background:color-mix(in srgb,var(--ui-green) 12%,transparent)}
+.al-badge.al-yellow{color:var(--ui-yellow);border-color:color-mix(in srgb,var(--ui-yellow) 45%,transparent);background:color-mix(in srgb,var(--ui-yellow) 12%,transparent)}
+.al-badge.al-red{color:var(--ui-red);border-color:color-mix(in srgb,var(--ui-red) 45%,transparent);background:color-mix(in srgb,var(--ui-red) 12%,transparent)}
+.al-badge.al-accent{color:var(--ui-accent);border-color:color-mix(in srgb,var(--ui-accent) 45%,transparent)}
+.al-dot{width:8px;height:8px;border-radius:50%;display:inline-block;margin-right:6px;background:var(--ui-green);box-shadow:0 0 0 3px color-mix(in srgb,var(--ui-green) 25%,transparent)}
+.al-meters{display:flex;flex-direction:column;gap:12px}
+.al-meter-head{display:flex;justify-content:space-between;gap:8px;margin-bottom:6px}
+.al-meter-name{font-weight:500}
+.al-meter-val{font-weight:650;font-variant-numeric:tabular-nums}
+.al-track{height:8px;border-radius:999px;background:color-mix(in srgb,var(--ui-text-secondary) 18%,transparent);overflow:hidden}
+.al-fill{height:100%;border-radius:999px;transition:width .4s ease}
+.al-fill.al-green{background:var(--ui-green)}.al-fill.al-yellow{background:var(--ui-yellow)}.al-fill.al-red{background:var(--ui-red)}
+.al-meter-sub{margin-top:5px;font-size:11.5px;color:var(--ui-text-secondary);font-variant-numeric:tabular-nums}
+.al-foot{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;border-top:1px solid var(--ui-stroke-secondary);padding-top:10px}
+.al-actions{display:flex;gap:6px;flex-wrap:wrap}
+.al-btn{font:inherit;font-size:12px;font-weight:550;padding:6px 12px;border-radius:8px;border:1px solid var(--ui-stroke-secondary);background:transparent;color:var(--ui-text-primary);cursor:pointer;transition:background .12s,border-color .12s}
+.al-btn:hover:not(:disabled){background:var(--ui-control-hover-background,color-mix(in srgb,var(--ui-text-secondary) 12%,transparent))}
+.al-btn:disabled{opacity:.5;cursor:default}
+.al-btn.al-primary{border-color:var(--ui-accent);color:var(--ui-accent);background:color-mix(in srgb,var(--ui-accent) 10%,transparent)}
+.al-btn.al-primary:hover:not(:disabled){background:color-mix(in srgb,var(--ui-accent) 20%,transparent)}
+.al-btn.al-selected{border-color:var(--ui-green);color:var(--ui-green);background:color-mix(in srgb,var(--ui-green) 12%,transparent)}
+.al-btn.al-ghost{border-color:transparent;color:var(--ui-text-secondary);padding:6px 8px}
+.al-seg{display:inline-flex;border:1px solid var(--ui-stroke-secondary);border-radius:10px;padding:3px;gap:3px}
+.al-seg .al-btn{border-color:transparent}
+.al-panel{border:1px dashed var(--ui-stroke-secondary);border-radius:12px;padding:12px 14px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-top:14px}
+.al-banner{border-radius:10px;padding:10px 14px;margin:0 0 12px;border:1px solid var(--ui-stroke-secondary)}
+.al-banner.al-info{border-color:color-mix(in srgb,var(--ui-accent) 45%,transparent);background:color-mix(in srgb,var(--ui-accent) 8%,transparent)}
+.al-banner.al-warn{border-color:color-mix(in srgb,var(--ui-yellow) 50%,transparent);background:color-mix(in srgb,var(--ui-yellow) 8%,transparent)}
+.al-banner.al-bad{border-color:color-mix(in srgb,var(--ui-red) 50%,transparent);background:color-mix(in srgb,var(--ui-red) 8%,transparent)}
+.al-details{font-size:11.5px;color:var(--ui-text-secondary);display:grid;gap:2px;word-break:break-all}
+.al-check{display:flex;gap:8px;align-items:center;margin-top:8px}
+.al-footer{margin-top:32px;font-size:11.5px;color:var(--ui-text-secondary)}
+`;
+function durationLabel(ms) {
+  const minutes = Math.max(0, Math.round(ms / 60000));
+  const d = Math.floor(minutes / 1440), h = Math.floor((minutes % 1440) / 60), m = minutes % 60;
+  if (d) return `${d}d ${h}h`;
+  if (h) return `${h}h ${m}m`;
+  return `${m}m`;
+}
+export function resetLabel(value, now = Date.now()) {
+  const time = typeof value === 'string' ? Date.parse(value) : NaN;
+  if (!Number.isFinite(time)) return 'reset time Unknown';
+  return time <= now ? `reset due (${localTime(value)})` : `resets in ${durationLabel(time - now)} · ${localTime(value)}`;
+}
+function agoLabel(value, now = Date.now()) {
+  const time = typeof value === 'string' ? Date.parse(value) : NaN;
+  if (!Number.isFinite(time)) return 'Unknown';
+  const seconds = Math.max(0, Math.round((now - time) / 1000));
+  return seconds < 60 ? `${seconds}s ago` : `${durationLabel(seconds * 1000)} ago`;
+}
+function tone(left) { return left > 40 ? 'al-green' : left > 15 ? 'al-yellow' : 'al-red'; }
+function windowName(window, agy) {
+  const label = String(window?.label ?? 'Limit');
+  if (agy) return `${/^Gemini/.test(label) ? 'Gemini' : 'Claude & GPT'} · ${/Five Hour/.test(label) ? '5-hour' : 'Weekly'}`;
+  return label === 'Session' ? '5-hour session' : label;
+}
+function Meter({ window, agy, owner }) {
+  const used = percent(window.used_percent);
+  const reportedLeft = agy ? percent(window.remaining_percent) : null;
+  const left = used === null ? null : Math.round(reportedLeft ?? (100 - used));
+  const name = windowName(window, agy);
+  return jsxs('div', { children: [
+    jsxs('div', { className: 'al-meter-head', children: [
+      jsx('span', { className: 'al-meter-name', children: name }),
+      jsx('span', { className: 'al-meter-val', children: left === null ? 'Unknown' : `${left}% left` })
+    ] }),
+    left === null ? null : jsx('div', { className: 'al-track', role: 'progressbar', 'aria-valuemin': 0, 'aria-valuemax': 100,
+      'aria-valuenow': left, 'aria-label': `${owner} ${name} remaining`,
+      children: jsx('div', { className: `al-fill ${tone(left)}`, style: { width: `${left}%` } }) }),
+    jsx('div', { className: 'al-meter-sub', children: `${used === null ? 'Usage Unknown' : `${Math.round(used)}% used`} · ${resetLabel(window.resets_at)}` })
+  ] });
+}
+function UsageBlock({ usageKey, account, controls, agy }) {
+  const detail = controls.details?.[usageKey];
+  const expanded = Boolean(controls.expanded?.[usageKey]);
+  const stale = isStale(account?.fetched_at, 120000);
+  const owner = account?.label ?? usageKey;
+  return jsxs('div', { className: 'al-meters', children: [
+    !account ? jsx('div', { className: 'al-muted', role: 'status', children: 'Loading usage…' })
+      : account.available ? ((account.windows ?? []).length ? (account.windows ?? []).map((window, index) => jsx(Meter, { window, agy, owner }, `${window.label}-${index}`))
+        : jsx('div', { className: 'al-muted', children: 'No limit windows reported.' }))
+      : jsx('div', { className: 'al-banner al-warn', children: `Unavailable: ${account.unavailable_reason ?? 'No provider usage available'}` }),
+    detail?.loading ? jsx('div', { role: 'status', className: 'al-faint', children: 'Refreshing usage…' }) : null,
+    detail?.error ? jsx('div', { role: 'alert', className: 'al-banner al-bad', children: 'Refresh failed; showing last known usage.' }) : null,
+    jsxs('div', { className: 'al-foot', children: [
+      jsx('span', { className: 'al-faint', children: `Updated ${agoLabel(account?.fetched_at)}${stale ? ' · stale' : ''}${account?.cache_age_seconds != null ? ` · cache age ${Math.round(account.cache_age_seconds)}s` : ''}${account?.refresh_coalesced ? ' · refresh coalesced' : ''}` }),
+      jsxs('div', { className: 'al-actions', children: [
+        jsx('button', { type: 'button', className: 'al-btn al-ghost', 'data-refresh': usageKey, title: `Refresh ${usageKey} usage`,
+          disabled: Boolean(detail?.loading), onClick: () => controls.refresh(usageKey), children: detail?.loading ? 'Refreshing…' : '↻ Refresh' }),
+        jsx('button', { type: 'button', className: 'al-btn al-ghost', 'data-more': usageKey,
+          onClick: () => { controls.toggle(usageKey); return controls.refresh(usageKey); }, children: expanded ? 'Hide details' : 'Details' })
+      ] })
+    ] }),
+    expanded ? jsxs('div', { className: 'al-details', children: [
+      jsx('span', { children: `Last updated: ${account?.fetched_at ?? 'Unknown'} · Cache age: ${account?.cache_age_seconds ?? 'Unknown'} seconds${account?.refresh_coalesced ? ' · refresh coalesced' : ''}` }),
+      jsx('span', { children: agy ? 'Google account subscription quota; not AI Studio/API billing.' : `Plan: ${account?.plan ?? 'Unknown'}` }),
+      ...((account?.windows ?? []).map((window, index) => jsx('span', { children: `${window.label}: resets ${window.resets_at ?? 'Unknown'} (scope ${window.scope ?? 'Unknown'})` }, `d-${index}`)))
+    ] }) : null
+  ] });
+}
+function Badge({ tone: kind, children, dot }) {
+  return jsxs('span', { className: `al-badge ${kind ? `al-${kind}` : ''}`, children: [dot ? jsx('span', { className: 'al-dot' }) : null, children] });
+}
+function AccountCard({ letter, title, subtitle, on, badges, usage, action }) {
+  return jsxs('article', { className: `al-card${on ? ' al-on' : ''}`, children: [
+    jsxs('div', { className: 'al-card-head', children: [
+      jsx('div', { className: 'al-avatar', children: letter }),
+      jsxs('div', { className: 'al-grow', children: [
+        jsx('div', { className: 'al-title', children: title }),
+        subtitle ? jsx('div', { className: 'al-faint', children: subtitle }) : null
+      ] }),
+      jsx('div', { className: 'al-badges', children: badges })
+    ] }),
+    action ?? null,
+    usage
+  ] });
+}
+export function exhausted(usage) {
+  return Boolean(usage?.available && (usage.windows ?? []).some(w => percent(w.used_percent) !== null && w.used_percent >= 100));
+}
+export function codexRoles(data, now = Date.now(), spent = new Set()) {
+  const roles = {};
+  const accounts = Array.isArray(data?.accounts) ? data.accounts : [];
+  const blockedAccount = a => spent.has(a.key) || (a.status && !['ok', 'unknown'].includes(a.status)) || (Date.parse(a.cooldown_until) || 0) > now;
+  if (data?.strategy === 'round_robin') {
+    for (const a of accounts) roles[a.key] = blockedAccount(a) ? 'cooldown' : 'rotation';
+    return roles;
+  }
+  let chosen = false;
+  for (const a of accounts) {
+    if (blockedAccount(a)) roles[a.key] = 'cooldown';
+    else if (!chosen) { roles[a.key] = 'in_use'; chosen = true; }
+    else roles[a.key] = 'backup';
+  }
+  return roles;
+}
+function roleBadge(role) {
+  if (role === 'in_use') return jsx(Badge, { tone: 'green', dot: true, children: 'In use' }, 'role');
+  if (role === 'rotation') return jsx(Badge, { tone: 'green', dot: true, children: 'In rotation' }, 'role');
+  if (role === 'cooldown') return jsx(Badge, { tone: 'yellow', children: 'Unavailable now' }, 'role');
+  if (role === 'backup') return jsx(Badge, { children: 'Backup' }, 'role');
+  return null;
+}
+function spentKeys(usageRows) { return new Set(usageRows.filter(exhausted).map(r => r.key)); }
+function CodexSection({ data, reason, busy, mutation, recoverMutation, runtime, scope, usageRows, controls }) {
+  const roles = codexRoles(data, Date.now(), spentKeys(usageRows));
+  const mode = data?.mode;
+  const statusRows = data?.accounts ?? [];
+  const codexKeys = data ? statusRows.map(a => a.key).filter(Boolean).sort() : [];
+  const canSwitch = data ? Boolean(data.can_switch_mode ?? (codexKeys.length >= 2)) : false;
+  const isTwoAB = codexKeys.length === 2 && codexKeys[0] === 'A' && codexKeys[1] === 'B';
+  const click = payload => {
+    if (!current(runtime, scope) || reason || !canSwitch || runtime.pending.get()) return;
+    return mutation.mutate({ ...payload, revision: data.revision });
+  };
+  const disabled = Boolean(reason || busy || !canSwitch);
+  const poolSpecs = isTwoAB
+    ? [{ mode: 'pool_ab', label: modeLabel('pool_ab'), payload: { mode: 'pool_ab' } },
+       { mode: 'pool_ba', label: modeLabel('pool_ba'), payload: { mode: 'pool_ba' } }]
+    : codexKeys.map(k => {
+      const m = k === 'A' ? 'pool_ab' : k === 'B' ? 'pool_ba' : `pool_${k.toLowerCase()}`;
+      return { mode: m, label: modeLabel(m), payload: { strategy: 'round_robin', primary: k } };
+    });
+  return jsxs('section', { className: 'al-section', 'aria-label': 'Credential selection mode', children: [
+    jsxs('div', { className: 'al-section-head', children: [
+      jsxs('div', { children: [
+        jsx('h2', { className: 'al-h2', children: 'OpenAI Codex' }),
+        jsx('div', { className: 'al-faint', children: data ? `Mode: ${modeLabel(mode)} · Strategy: ${data.strategy}` : 'Metadata unavailable' })
+      ] })
+    ] }),
+    data?.has_pending_recovery && recoverMutation ? jsxs('div', { role: 'alert', className: 'al-banner al-warn', style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }, children: [
+      jsx('span', { children: 'A previous routing update did not finish cleanly. Recover previous priorities to clear the lock marker.' }),
+      jsx('button', { type: 'button', className: 'al-btn al-primary', 'data-recover-pending': 'true', disabled: Boolean(busy || recoverMutation.isPending),
+        onClick: () => recoverMutation.mutate(), children: recoverMutation.isPending ? 'Recovering…' : 'Recover previous routing' })
+    ] }) : null,
+    ...(data?.warnings ?? []).map((warning, index) => jsx('p', { role: 'alert', className: 'al-banner al-warn', children: warning }, `warning-${index}`)),
+    !data
+      ? jsx('div', { className: 'al-faint', children: 'Waiting for Codex account metadata…' })
+      : !codexKeys.length
+        ? jsx('div', { className: 'al-banner al-info', children: 'No OpenAI Codex accounts linked in this profile yet. Sign in with Hermes to add one.' })
+        : jsx('div', { className: 'al-grid', children: codexKeys.map(key => {
+          const account = statusRows.find(a => a.key === key);
+          const usage = usageRows.find(r => r.key === key);
+          const role = roles[key];
+          const targetMode = `${key.toLowerCase()}_first`;
+          const preferred = mode === targetMode;
+          const cliSlot = data?.cli_slots?.[key];
+          const otherHint = isTwoAB ? `auto-failover to ${key === 'A' ? 'B' : 'A'}` : 'auto-failover enabled';
+          const payload = isTwoAB ? { mode: targetMode } : { strategy: 'fill_first', primary: key };
+          return jsx(AccountCard, { letter: key, on: role === 'in_use' || role === 'rotation',
+            title: usage?.label ?? account?.label ?? `Account ${key}`,
+            subtitle: [account?.id ? `ID ${account.id}` : null, usage?.plan ? `${usage.plan} plan` : null,
+              cliSlot ? (cliSlot.saved ? 'Codex CLI slot ready' : 'Codex CLI slot missing') : null,
+              account && account.status !== 'ok' ? `status: ${account.status}` : null,
+              account?.cooldown_until ? `until ${localTime(account.cooldown_until)}` : null].filter(Boolean).join(' · '),
+            badges: [exhausted(usage) ? jsx(Badge, { tone: 'red', children: 'Limit reached' }, 'spent') : roleBadge(role), preferred ? jsx(Badge, { tone: 'accent', children: 'Preferred' }, 'pref') : null],
+            action: canSwitch ? jsx('button', { type: 'button', className: `al-btn ${preferred ? 'al-selected' : 'al-primary'}`, 'data-mode': targetMode,
+              disabled, 'aria-pressed': preferred, onClick: () => click(payload),
+              children: preferred ? `✓ Using ${key} first (${otherHint})` : `Use account ${key} (${otherHint})` }) : null,
+            usage: jsx(UsageBlock, { usageKey: key, account: usage, controls }) }, key);
+        }) }),
+    canSwitch ? jsxs('div', { className: 'al-panel', children: [
+      jsxs('div', { children: [
+        jsx('div', { style: { fontWeight: 600 }, children: 'Weighted pool (70/30 + clock-priming)' }),
+        jsx('div', { className: 'al-faint', children: 'Starts 5-hour reset windows together, splits requests 70/30 (primary/secondary), and auto-fails over 100% if an account hits its limit. Pick "Use account" above to drain one account first.' })
+      ] }),
+      jsx('div', { className: 'al-seg', children: poolSpecs.map(spec => jsx('button', {
+        type: 'button', className: `al-btn ${mode === spec.mode ? 'al-selected' : ''}`, 'data-mode': spec.mode, disabled,
+        'aria-pressed': mode === spec.mode, onClick: () => click(spec.payload), children: spec.label }, spec.mode)) })
+    ] }) : (data && codexKeys.length === 1 ? jsx('div', { className: 'al-faint', style: { marginTop: 10 }, children: 'Single Codex account linked. Link a second account in Hermes to enable priority switching and 70/30 weighted pooling.' }) : null),
+    (data?.ignored_duplicates?.length ? jsx('div', { className: 'al-faint', style: { marginTop: 6 }, children: `Deduplicated ${data.ignored_duplicates.length} duplicate-principal Codex row(s) in code (auth.json left untouched).` }) : null),
+    jsx('div', { className: 'al-faint', style: { marginTop: 8 }, children: `Metadata fetched: ${agoLabel(data?.fetched_at)} · ${EFFECT}` })
+  ] });
+}
+function AgySection({ ctx, runtime, scope, safe, pending, usageRows, controls }) {
+  const query = useScopedQuery(ctx, runtime, scope, 'agy');
+  const mutation = useAgyMutation(ctx, runtime, scope);
+  const modeMutation = useAgyModeMutation(ctx, runtime, scope);
+  const stop = useValue(runtime.agyStopWorkers);
+  const data = safe && query.data?.profile === scope.targetProfile ? query.data : null;
+  const workers = data?.workers_running ?? 0;
+  const workersDetectable = data?.workers_detectable !== false;
+  const busy = Boolean(pending || mutation.isPending || modeMutation.isPending);
+  const mode = data?.mode ?? (data?.active === 'B' ? 'b_first' : 'a_first');
+  const inPool = mode === 'pool_ab' || mode === 'pool_ba';
+  const bothSaved = Boolean(data?.accounts?.find(a => a.key === 'A')?.saved && data?.accounts?.find(a => a.key === 'B')?.saved);
+  const reason = !safe ? 'Connect to a verified Hermes profile/gateway to switch accounts.'
+    : query.isError ? 'Antigravity account status unavailable (the gateway backend may need the upgrade). Switching is disabled.'
+    : !data ? 'Loading Antigravity accounts…'
+    : isStale(data.fetched_at, 45000) ? 'Antigravity account status is stale; wait for a refresh before switching.' : '';
+  return jsxs('section', { className: 'al-section', 'aria-label': 'Antigravity account', children: [
+    jsxs('div', { className: 'al-section-head', children: [
+      jsxs('div', { children: [
+        jsx('h2', { className: 'al-h2', children: 'Antigravity' }),
+        jsx('div', { className: 'al-faint', children: data ? `Mode: ${modeLabel(mode)} · Live account: ${data.active ? `Antigravity ${data.active}${data.active === 'A' ? ' (main)' : ' (secondary)'}` : 'not recorded'}` : 'Live account: Unknown' })
+      ] }),
+      jsx('div', { className: 'al-faint', children: 'Google subscription quota, not AI Studio/API billing. Pool mode rotates new Hermes chats.' })
+    ] }),
+    reason ? jsx('p', { role: query.isError ? 'alert' : 'status', className: `al-banner ${query.isError ? 'al-bad' : 'al-info'}`, children: reason }) : null,
+    workers ? jsxs('div', { role: 'alert', className: 'al-banner al-warn', children: [
+      `${workers} Antigravity worker(s) running. Switching requires stopping them; in-flight Antigravity replies will be cut off.`,
+      jsxs('label', { className: 'al-check', children: [
+        jsx('input', { type: 'checkbox', 'data-agy-stop': 'workers', checked: Boolean(stop), onChange: event => runtime.agyStopWorkers.set(Boolean(event?.target?.checked)) }),
+        'Stop running Antigravity workers when switching'
+      ] })
+    ] }) : null,
+    ...(data?.warnings ?? []).map((warning, index) => jsx('p', { role: 'alert', className: 'al-banner al-warn', children: warning }, `agy-warning-${index}`)),
+    jsx('div', { className: 'al-grid', children: AGY_KEYS.map(key => {
+      const account = data?.accounts?.find(a => a.key === key);
+      const live = data?.active === key;
+      const pinned = !inPool && live;
+      const disabled = Boolean(reason || busy || !account?.saved || pinned || (!live && (!workersDetectable || (workers && !stop))));
+      const rotating = inPool && Boolean(account?.saved);
+      return jsx(AccountCard, { letter: key, on: live || rotating,
+        title: `Antigravity ${key}`, subtitle: key === 'A' ? 'Main account' : 'Secondary account',
+        badges: [exhausted(usageRows.find(r => r.key === `antigravity-${key}`)) ? jsx(Badge, { tone: 'red', children: 'Limit reached' }, 'spent') : null, rotating ? jsx(Badge, { tone: 'green', dot: true, children: 'In rotation' }, 'rot') : live ? jsx(Badge, { tone: 'green', dot: true, children: 'Live · in use' }, 'live') : account && !account.saved ? jsx(Badge, { tone: 'red', children: 'Not signed in' }, 'ns') : jsx(Badge, { children: 'Standby' }, 'sb')],
+        action: jsx('button', { type: 'button', className: `al-btn ${pinned ? 'al-selected' : 'al-primary'}`, 'data-agy-select': key, disabled, 'aria-pressed': pinned,
+          onClick: () => {
+            if (disabled || !current(runtime, scope) || runtime.pending.get()) return;
+            return mutation.mutate({ account: key, revision: data.revision, stopWorkers: Boolean(workers && stop) });
+          },
+          children: pinned ? `✓ Antigravity ${key} is live (auto-failover to ${key === 'A' ? 'B' : 'A'})` : account && !account.saved ? 'Sign in required (no login saved)' : `Use Antigravity ${key}${key === 'A' ? ' (main)' : ''} (auto-failover to ${key === 'A' ? 'B' : 'A'})` }),
+        usage: jsx(UsageBlock, { usageKey: `antigravity-${key}`, account: usageRows.find(r => r.key === `antigravity-${key}`), controls, agy: true }) }, key);
+    }) }),
+    jsxs('div', { className: 'al-panel', children: [
+      jsxs('div', { children: [
+        jsx('div', { style: { fontWeight: 600 }, children: 'Weighted pool (70/30 + clock-priming)' }),
+        jsx('div', { className: 'al-faint', children: 'Starts both 5-hour windows together, routes 70/30 between primary and secondary for new chats, and auto-fails over 100% on quota limit.' })
+      ] }),
+      jsx('div', { className: 'al-seg', children: ['pool_ab', 'pool_ba'].map(target => {
+        const poolDisabled = Boolean(reason || busy || !bothSaved);
+        return jsx('button', {
+          type: 'button', className: `al-btn ${mode === target ? 'al-selected' : ''}`, 'data-agy-mode': target, disabled: poolDisabled,
+          'aria-pressed': mode === target, onClick: () => {
+            if (poolDisabled || !current(runtime, scope) || runtime.pending.get()) return;
+            return modeMutation.mutate({ mode: target, revision: data.revision, stopWorkers: false });
+          }, children: modeLabel(target) }, target);
+      }) })
+    ] }),
+    jsx('div', { className: 'al-faint', style: { marginTop: 8 }, children: `Checked: ${agoLabel(data?.fetched_at)}${query.isFetching ? ' · refreshing' : ''} · ${AGY_EFFECT}` })
+  ] });
+}
+function lookupSessionEntry(map, sessionId, storedSessionId) {
+  if (!map || typeof map !== 'object') return null;
+  for (const id of [storedSessionId, sessionId]) {
+    if (typeof id === 'string' && id && map[id]) return { key: id, value: map[id] };
+  }
+  return null;
+}
+const COMPOSER_TRIGGER_CSS = `
+.al-composer-acct{display:inline-flex;align-items:center;gap:5px}
+.al-acct-trigger{display:inline-flex;align-items:center;gap:6px;font:inherit;font-size:11.5px;line-height:1.25;padding:4px 8px;border-radius:7px;border:1px solid var(--ui-stroke-primary,var(--ui-stroke-secondary));background:var(--ui-bg-secondary,transparent);color:var(--ui-text-primary);max-width:210px;cursor:pointer;transition:background .12s,border-color .12s;appearance:none;-webkit-appearance:none}
+.al-acct-trigger:hover:not(:disabled){background:var(--ui-control-hover-background,var(--ui-bg-secondary));border-color:var(--ui-stroke-primary,var(--ui-stroke-secondary))}
+.al-acct-trigger:focus-visible{outline:1.5px solid var(--ui-accent);outline-offset:1px}
+.al-acct-trigger:disabled{opacity:.55;cursor:default}
+.al-acct-trigger.al-acct-pinned{border-color:var(--ui-accent);font-weight:500}
+.al-acct-trigger-label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.al-acct-chevron{font-size:9px;flex-shrink:0;color:var(--ui-text-secondary)}
+.al-acct-group{padding:6px 8px 3px;font-size:10.5px;font-weight:600;text-transform:uppercase;letter-spacing:.04em;color:var(--ui-text-secondary);user-select:none}
+.al-acct-item-row{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;min-width:0}
+.al-acct-item-main{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.al-acct-item-meta{font-size:11px;color:var(--ui-text-secondary);flex-shrink:0}
+.al-acct-check{font-size:12px;font-weight:700;color:var(--ui-accent);flex-shrink:0;margin-left:4px}
+`;
+function lookupSessionByAlias(map, sessionId) {
+  if (!map || typeof map !== 'object' || !sessionId) return null;
+  if (map[sessionId]) return { key: sessionId, value: map[sessionId] };
+  for (const [k, entry] of Object.entries(map)) {
+    if (Array.isArray(entry?.aliases) && entry.aliases.includes(sessionId)) return { key: k, value: entry };
+  }
+  return null;
+}
+function ComposerAccountControl({ ctx, runtime }) {
+  const scope = useValue(runtime.scope);
+  const sessionId = useValue(host.state.focusedSessionId ?? runtime.emptyAtom);
+  const storedSessionId = useValue(host.state.focusedStoredSessionId ?? runtime.emptyAtom);
+  const model = useValue(host.state.model ?? runtime.emptyAtom) ?? '';
+  const explicitProvider = useValue(host.state.provider ?? runtime.emptyAtom) ?? '';
+  const accountsQuery = useScopedQuery(ctx, runtime, scope, 'accounts');
+  const bindMutation = useSessionBindingMutation(ctx, runtime, scope);
+  const [open, setOpen] = useState(false);
+  if (!allowed(scope) || isBackendNotFound(runtime, scope, accountsQuery)) return null;
+  const catalog = accountsQuery.data;
+  const providers = Array.isArray(catalog?.providers) ? catalog.providers : [];
+  if (!providers.length) return null;
+  const activeProviderId = inferProviderFromModel(model, providers, explicitProvider);
+  const activeProvider = activeProviderId ? providers.find(p => p.provider === activeProviderId) : null;
+  const bindingEntry = lookupSessionEntry(catalog?.bindings, sessionId, storedSessionId) || lookupSessionByAlias(catalog?.bindings, sessionId);
+  const runtimeEntry = lookupSessionEntry(catalog?.runtime, sessionId, storedSessionId) || (bindingEntry?.key && catalog?.runtime?.[bindingEntry.key] ? { key: bindingEntry.key, value: catalog.runtime[bindingEntry.key] } : null);
+  const pinnedProviders = bindingEntry?.value?.providers ?? {};
+  const runtimeProviders = runtimeEntry?.value ?? {};
+  const currentProvider = activeProviderId ?? Object.keys(pinnedProviders)[0] ?? null;
+  const pinnedAcct = currentProvider ? (pinnedProviders[currentProvider] ?? '') : '';
+  const rtInfo = currentProvider ? (runtimeProviders[currentProvider] ?? null) : null;
+  const currentVal = currentProvider && pinnedAcct ? `${currentProvider}::${pinnedAcct}` : '';
+  const hasSession = Boolean(storedSessionId || sessionId);
+  const autoText = activeProvider
+    ? `Acct: Auto (${activeProvider.mode === 'pool_ba' ? '70/30 B→A' : activeProvider.mode === 'pool_ab' ? '70/30 A→B' : shortProviderTag(activeProvider.provider)})`
+    : 'Acct: Auto (pool)';
+  const selectValue = rawValue => {
+    const raw = String(rawValue ?? '');
+    setOpen(false);
+    if (!hasSession || !current(runtime, scope)) return;
+    if (!raw) {
+      const targetProv = currentProvider || activeProviderId || providers[0]?.provider;
+      if (!targetProv) return;
+      return bindMutation.mutate({ sessionId, storedSessionId, provider: targetProv, account: null });
+    }
+    const sep = raw.indexOf('::');
+    if (sep <= 0) return;
+    const prov = raw.slice(0, sep);
+    const acct = raw.slice(sep + 2);
+    return bindMutation.mutate({ sessionId, storedSessionId, provider: prov, account: acct });
+  };
+  const otherProviders = activeProvider ? providers.filter(p => p.provider !== activeProvider.provider) : providers;
+  const currentProviderObj = currentProvider ? providers.find(p => p.provider === currentProvider) : null;
+  const pinnedAccountObj = currentProviderObj?.accounts?.find(a => a.key === pinnedAcct);
+  const triggerText = pinnedAcct && currentProvider
+    ? `${shortProviderTag(currentProvider)} ${pinnedAcct}${pinnedAccountObj?.label ? ` · ${pinnedAccountObj.label}` : ''}`
+    : autoText;
+  const disabled = !hasSession || bindMutation.isPending;
+  const renderOption = (provObj, acct) => {
+    const provId = provObj.provider;
+    const canPin = provObj.capabilities?.pin !== false;
+    const val = `${provId}::${acct.key}`;
+    const selected = currentVal === val;
+    const statusNote = !canPin ? 'read-only' : (acct.status && acct.status !== 'ok' && acct.status !== 'unknown' ? acct.status : '');
+    return jsx(DropdownMenuItem, {
+      'data-chat-account-option': val,
+      'data-selected': selected ? 'true' : 'false',
+      disabled: !canPin,
+      onSelect: () => (canPin ? selectValue(val) : undefined),
+      children: jsxs('span', { className: 'al-acct-item-row', children: [
+        jsx('span', { className: 'al-acct-item-main', style: selected ? { fontWeight: 600 } : undefined, children: `${shortProviderTag(provId)} ${acct.key} · ${acct.label}` }),
+        jsxs('span', { style: { display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0 }, children: [
+          statusNote ? jsx('span', { className: 'al-acct-item-meta', children: statusNote }) : null,
+          selected ? jsx('span', { className: 'al-acct-check', 'aria-hidden': 'true', children: '✓' }) : null
+        ] })
+      ] })
+    }, val);
+  };
+  return jsxs('span', { className: 'al-composer-acct', children: [
+    jsx('style', { children: COMPOSER_TRIGGER_CSS }),
+    jsxs(DropdownMenu, {
+      open: open && !disabled,
+      onOpenChange: next => { if (!disabled) setOpen(Boolean(next)); },
+      children: [
+        jsx(DropdownMenuTrigger, {
+          asChild: true,
+          children: jsxs('button', {
+            type: 'button',
+            'data-chat-account-select': 'true',
+            'data-chat-account-value': currentVal,
+            'aria-label': 'Account for this chat',
+            title: hasSession ? 'Pin a specific account for this chat (auto-failover stays enabled on quota limits)' : 'Start or open a chat to pin an account',
+            className: `al-acct-trigger${pinnedAcct ? ' al-acct-pinned' : ''}`,
+            disabled,
+            children: [
+              jsx('span', { className: 'al-acct-trigger-label', children: triggerText }),
+              jsx('span', { className: 'al-acct-chevron', 'aria-hidden': 'true', children: open ? '▲' : '▼' })
+            ]
+          })
+        }),
+        jsxs(DropdownMenuContent, {
+          align: 'end',
+          side: 'top',
+          sideOffset: 8,
+          collisionPadding: 8,
+          'data-chat-account-menu': 'true',
+          style: { minWidth: 240, maxWidth: 340, maxHeight: 'var(--radix-dropdown-menu-content-available-height, 360px)', overflowY: 'auto' },
+          children: [
+            jsx(DropdownMenuItem, {
+              'data-chat-account-option': '',
+              'data-selected': !currentVal ? 'true' : 'false',
+              onSelect: () => selectValue(''),
+              children: jsxs('span', { className: 'al-acct-item-row', children: [
+                jsx('span', { className: 'al-acct-item-main', style: !currentVal ? { fontWeight: 600 } : undefined, children: autoText }),
+                !currentVal ? jsx('span', { className: 'al-acct-check', 'aria-hidden': 'true', children: '✓' }) : null
+              ] })
+            }, 'auto'),
+            ...(activeProvider && activeProvider.accounts.length ? [
+              jsx(DropdownMenuSeparator, {}, 'sep-active'),
+              jsx('div', { className: 'al-acct-group', role: 'presentation', children: activeProvider.label || activeProvider.provider }, `hdr-${activeProvider.provider}`),
+              ...activeProvider.accounts.map(a => renderOption(activeProvider, a))
+            ] : []),
+            ...otherProviders.flatMap(p => (p.accounts && p.accounts.length ? [
+              jsx(DropdownMenuSeparator, {}, `sep-${p.provider}`),
+              jsx('div', { className: 'al-acct-group', role: 'presentation', children: p.label || p.provider }, `hdr-${p.provider}`),
+              ...p.accounts.map(a => renderOption(p, a))
+            ] : []))
+          ]
+        })
+      ]
+    }),
+    rtInfo?.failed_over ? jsx('span', {
+      'data-chat-failover-badge': 'true',
+      title: rtInfo.reason || `Pinned ${rtInfo.pinned} hit limit; auto-failed over to ${rtInfo.active}.`,
+      style: {
+        fontSize: 10.5, fontWeight: 600, padding: '2px 6px', borderRadius: 999,
+        color: 'var(--ui-yellow)', border: '1px solid color-mix(in srgb,var(--ui-yellow) 50%,transparent)',
+        background: 'color-mix(in srgb,var(--ui-yellow) 12%,transparent)', whiteSpace: 'nowrap'
+      },
+      children: `⚡ Failover → ${rtInfo.active}`
+    }) : null
+  ] });
+}
+function SessionAccountBadge({ ctx, runtime, sessionId }) {
+  const scope = useValue(runtime.scope);
+  const accountsQuery = useScopedQuery(ctx, runtime, scope, 'accounts');
+  if (!allowed(scope) || !sessionId || isBackendNotFound(runtime, scope, accountsQuery)) return null;
+  const catalog = accountsQuery.data;
+  const bindingEntry = lookupSessionByAlias(catalog?.bindings, sessionId);
+  const pinned = bindingEntry?.value?.providers;
+  const rtMap = catalog?.runtime?.[sessionId] || (bindingEntry?.key ? catalog?.runtime?.[bindingEntry.key] : null);
+  const entries = pinned ? Object.entries(pinned) : [];
+  if (!entries.length) return null;
+  const [provider, acctKey] = entries[0];
+  const rtInfo = rtMap?.[provider];
+  const failedOver = Boolean(rtInfo?.failed_over);
+  const label = shortAccountBadge(provider, acctKey, rtInfo);
+  const extraCount = entries.length > 1 ? ` +${entries.length - 1}` : '';
+  return jsx('span', {
+    'data-session-account-badge': sessionId,
+    title: failedOver
+      ? (rtInfo?.reason || `Pinned ${acctKey} hit limit; auto-failed over to ${rtInfo?.active}.`)
+      : `Pinned to ${shortProviderTag(provider)} ${acctKey} (auto-failover enabled)`,
+    style: {
+      fontSize: 10, fontWeight: 600, padding: '1px 5px', borderRadius: 999, whiteSpace: 'nowrap',
+      color: failedOver ? 'var(--ui-yellow)' : 'var(--ui-accent)',
+      border: `1px solid color-mix(in srgb,${failedOver ? 'var(--ui-yellow)' : 'var(--ui-accent)'} 45%,transparent)`,
+      background: `color-mix(in srgb,${failedOver ? 'var(--ui-yellow)' : 'var(--ui-accent)'} 10%,transparent)`
+    },
+    children: `${label}${extraCount}`
+  });
+}
+function AccountsPage({ ctx, runtime, scope }) {
+  const status = useScopedQuery(ctx, runtime, scope, 'status');
+  const accountsQuery = useScopedQuery(ctx, runtime, scope, 'accounts');
+  const backendMissing = isBackendNotFound(runtime, scope, status) || isBackendNotFound(runtime, scope, accountsQuery);
+  const catalogData = allowed(scope) ? accountsQuery.data : null;
+  const hasCatalog = Array.isArray(catalogData?.providers);
+  const agyProvider = catalogData?.providers?.find(p => p.provider === 'antigravity-subscription-directsdk');
+  const claudeProvider = catalogData?.providers?.find(p => p.provider === 'claude-subscription-directsdk-experimental');
+  // Only this page mounts usage observers; the persistent status chip never fetches usage.
+  const usage = useScopedQuery(ctx, runtime, scope, 'usage', { enabled: !backendMissing });
+  const agyQuery = useScopedQuery(ctx, runtime, scope, 'agy', { enabled: !backendMissing && (!hasCatalog || Boolean(agyProvider)) });
+  const bindMutation = useSessionBindingMutation(ctx, runtime, scope);
+  const recoverMutation = useRecoverMutation(ctx, runtime, scope);
+  const client = useQueryClient();
+  const controlsState = useValue(runtime.usageControls);
+  const controlsKey = scopeKey(scope);
+  const controls = controlsState.key === controlsKey ? controlsState : { key: controlsKey, details: {}, expanded: {} };
+  const change = fn => { if (current(runtime, scope)) {
+    const old = runtime.usageControls.get();
+    runtime.usageControls.set(fn(old.key === controlsKey ? old : { key: controlsKey, details: {}, expanded: {} }));
+  } };
+  const validRefreshKeys = new Set([...USAGE_KEYS, ...(status.data?.accounts ?? []).map(a => a.key).filter(Boolean)]);
+  const refresh = async account => {
+    if (!current(runtime, scope) || (account !== 'all' && !validRefreshKeys.has(account))) return;
+    const old = runtime.usageControls.get();
+    if (old.key === controlsKey && old.details[account]?.loading) return;
+    change(state => ({ ...state, details: { ...state.details, [account]: { loading: true, error: false } } }));
+    const key = queryKey(scope, 'usage');
+    try {
+      await verifyCurrent(runtime, scope);
+      assertCurrent(runtime, scope);
+      const path = account === 'all' ? '/usage?refresh=true' : `/usage?account=${encodeURIComponent(account)}&refresh=true`;
+      const result = await ctx.rest(path, { method: 'GET', timeoutMs: account === 'all' ? 90000 : 60000 });
+      assertCurrent(runtime, scope);
+      if (!result || !Array.isArray(result.accounts) || (account !== 'all' && (result.accounts.length !== 1 || result.accounts[0].key !== account))) throw new Error('Invalid usage response');
+      assertCurrent(runtime, scope);
+      client.setQueryData(key, previous => mergeUsage(previous, result));
+      assertCurrent(runtime, scope);
+      change(state => ({ ...state, details: { ...state.details, [account]: { loading: false, error: false } } }));
+    } catch (error) {
+      if (current(runtime, scope)) change(state => ({ ...state, details: { ...state.details, [account]: { loading: false, error: true } } }));
+    }
+  };
+  const toggle = account => change(state => ({ ...state, expanded: { ...state.expanded, [account]: !state.expanded[account] } }));
+  const mutation = useModeMutation(ctx, runtime, scope);
+  const pending = useValue(runtime.pending);
+  const notice = useValue(runtime.message);
+  const reason = blocked(scope, status);
+  const safe = allowed(scope);
+  const data = safe && status.data?.profile === scope.targetProfile ? status.data : null;
+  const agyData = safe && agyQuery.data?.profile === scope.targetProfile ? agyQuery.data : null;
+  const message = notice?.key === scopeKey(scope) ? notice.text : '';
+  const usageRows = safe ? (usage.data?.accounts ?? []) : [];
+  const allControls = { ...controls, refresh, toggle };
+  const roles = codexRoles(data, Date.now(), spentKeys(usageRows));
+  const codexCount = data?.accounts?.length ?? 0;
+  const codexNow = data ? (data.strategy === 'round_robin' && codexCount >= 2
+    ? (codexCount === 2 ? (data.mode === 'pool_ba' ? 'A + B (70/30 · B→A)' : 'A + B (70/30 · A→B)') : `Pool (${codexCount} accts · ${data.primary || data.accounts[0]?.key || 'A'} primary 70/30)`)
+    : (() => {
+      const key = Object.keys(roles).find(k => roles[k] === 'in_use');
+      const label = data.accounts.find(a => a.key === key)?.label;
+      return key ? `Account ${key}${label ? ` · ${label}` : ''}` : 'None available';
+    })()) : 'Unknown';
+  const claudeAccounts = Array.isArray(claudeProvider?.accounts) && claudeProvider.accounts.length ? claudeProvider.accounts : null;
+  const claudeUsage = usageRows.find(r => r.key === 'claude');
+  const showAgy = !hasCatalog || Boolean(agyProvider) || Boolean(agyData?.accounts?.some(a => a.saved));
+  const showClaude = !hasCatalog || Boolean(claudeProvider) || Boolean(claudeUsage?.available);
+  const claudeLinked = Boolean(claudeAccounts?.length || claudeUsage?.available);
+  const extraProviders = (catalogData?.providers ?? []).filter(p => !['openai-codex', 'antigravity-subscription-directsdk', 'claude-subscription-directsdk-experimental'].includes(p.provider));
+  const pinnedSessions = Object.entries(catalogData?.bindings ?? {}).flatMap(([sid, entry]) =>
+    Object.entries(entry?.providers ?? {}).map(([prov, acct]) => ({ sid, prov, acct, rt: catalogData?.runtime?.[sid]?.[prov] ?? null }))
+  );
+  const hooks = data?.runtime_hooks;
+  const hooksWarning = hooks && (hooks.installed === false || hooks.version_mismatch === true || hooks.stale === true)
+    ? (hooks.version_mismatch
+      ? `Gateway runtime hooks version mismatch (${hooks.plugin_version || 'unknown'} vs ${data.plugin_version || 'current'}). Restart the Hermes gateway so per-chat pinning and 70/30 pooling match the dashboard.`
+      : 'Gateway runtime hooks are not active on this host. Read-only limits and A/B priority switching still work, but per-chat pinning and 70/30 weighted pooling require enabling and restarting the gateway plugin.')
+    : '';
+  const pill = (k, v, live) => jsxs('div', { className: 'al-pill', children: [
+    live ? jsx('span', { className: 'al-dot' }) : null,
+    jsxs('div', { children: [jsx('div', { className: 'al-pill-k', children: k }), jsx('div', { className: 'al-pill-v', children: v })] })
+  ] }, k);
+  return jsxs('main', { 'aria-label': 'Accounts & Limits', className: 'al-page', style: { overflow: 'auto', height: '100%' }, children: [
+    jsx('style', { children: CSS }),
+    jsxs('div', { className: 'al-top', children: [
+      jsxs('div', { children: [
+        jsx('h1', { className: 'al-h1', children: 'Accounts & Limits' }),
+        jsx('div', { className: 'al-faint', children: `Connection: ${scope.connectionId ?? 'Unresolved'} · Profile: ${scope.profile ?? 'Unresolved'}` })
+      ] }),
+      safe && !backendMissing ? jsx('button', { type: 'button', className: 'al-btn', 'data-refresh': 'all', disabled: Boolean(controls.details.all?.loading), onClick: () => refresh('all'), children: controls.details.all?.loading ? 'Refreshing…' : '↻ Refresh all usage' }) : null
+    ] }),
+    backendMissing ? jsxs('div', { role: 'alert', className: 'al-banner al-warn', 'data-backend-missing': 'true', children: [
+      'Accounts & Limits backend is not installed on this gateway host (HTTP 404). Install and enable the full accounts-limits plugin on the gateway to manage accounts, pools, and live limits.'
+    ] }) : jsxs('div', { children: [
+      jsxs('div', { className: 'al-summary', 'aria-label': 'Accounts in use', children: [
+        pill('Codex in use', codexNow, Boolean(data && codexCount > 0)),
+        showAgy ? pill('Antigravity live', agyData?.mode === 'pool_ab' ? 'A + B (70/30 · A→B)' : agyData?.mode === 'pool_ba' ? 'A + B (70/30 · B→A)' : agyData?.active ? `Antigravity ${agyData.active}${agyData.active === 'A' ? ' (main)' : ' (secondary)'}` : 'Unknown', Boolean(agyData?.active || agyData?.mode === 'pool_ab' || agyData?.mode === 'pool_ba')) : null,
+        showClaude ? pill('Claude', claudeAccounts && claudeAccounts.length > 1 ? `${claudeAccounts.length} accounts linked` : claudeLinked ? 'Subscription' : 'Not linked', claudeLinked) : null
+      ] }),
+      reason ? jsx('p', { role: status.isError ? 'alert' : 'status', className: `al-banner ${status.isError ? 'al-bad' : 'al-info'}`, children: reason }) : null,
+      hooksWarning ? jsx('p', { role: 'status', className: 'al-banner al-warn', 'data-hooks-warning': 'true', children: hooksWarning }) : null,
+      message ? jsx('p', { role: 'status', 'aria-live': 'polite', className: 'al-banner al-info', children: message }) : null,
+      pending ? jsx('p', { role: 'status', className: 'al-faint', children: 'Saving…' }) : null,
+      !safe ? jsx('p', { className: 'al-banner al-warn', children: 'Usage hidden until a verified profile/gateway connection is active.' }) : null,
+      safe && usage.isError ? jsx('p', { role: 'alert', className: 'al-banner al-bad', children: 'Usage request failed; any displayed cached values may be stale.' }) : null,
+      safe && controls.details.all?.error ? jsx('p', { role: 'alert', className: 'al-banner al-bad', children: 'Refresh all failed; showing last known usage.' }) : null,
+      safe && usage.data && isStale(usage.data.fetched_at, 120000) ? jsx('p', { role: 'status', className: 'al-banner al-warn', children: 'Usage snapshot is stale.' }) : null,
+      jsx(CodexSection, { data, reason, busy: Boolean(pending || mutation.isPending), mutation, recoverMutation, runtime, scope, usageRows, controls: allControls }),
+      showAgy ? jsx(AgySection, { ctx, runtime, scope, safe, pending, usageRows, controls: allControls }) : null,
+      showClaude ? jsxs('section', { className: 'al-section', 'aria-label': 'Claude', children: [
+        jsxs('div', { className: 'al-section-head', children: [
+          jsx('h2', { className: 'al-h2', children: 'Claude' }),
+          jsx('div', { className: 'al-faint', children: 'Claude subscription credentials detected on this gateway host.' })
+        ] }),
+        jsx('div', { className: 'al-grid', children: claudeAccounts && claudeAccounts.length > 1
+          ? claudeAccounts.map(acct => jsx(AccountCard, {
+            letter: String(acct.key || 'C').slice(0, 2).toUpperCase(), on: acct.status === 'ok',
+            title: acct.label || `Claude ${acct.key}`,
+            subtitle: acct.default ? 'Default ~/.claude login' : `Isolated slot (${acct.key})`,
+            badges: [acct.status === 'cooldown' ? jsx(Badge, { tone: 'yellow', children: 'Cooldown' }, 'cd') : jsx(Badge, { tone: 'green', dot: true, children: 'Ready' }, 'ok')],
+            usage: acct.default ? jsx(UsageBlock, { usageKey: 'claude', account: claudeUsage, controls: allControls }) : null
+          }, acct.key))
+          : jsx(AccountCard, { letter: 'C', on: claudeLinked, title: claudeUsage?.label ?? 'Claude subscription',
+            subtitle: claudeLinked ? 'Single subscription account' : 'No Claude login linked',
+            badges: [claudeLinked ? jsx(Badge, { tone: 'green', dot: true, children: 'In use' }, 'use') : jsx(Badge, { children: 'Not linked' }, 'nl')],
+            usage: jsx(UsageBlock, { usageKey: 'claude', account: claudeUsage, controls: allControls }) }) })
+      ] }) : null,
+      extraProviders.length ? jsxs('section', { className: 'al-section', 'aria-label': 'Other linked providers', children: [
+        jsx('div', { className: 'al-section-head', children: jsx('h2', { className: 'al-h2', children: 'Other linked providers' }) }),
+        jsx('div', { className: 'al-grid', children: extraProviders.map(p => jsx(AccountCard, {
+          letter: shortProviderTag(p.provider).slice(0, 2).toUpperCase(), on: true,
+          title: p.label || p.provider,
+          subtitle: `${p.accounts.length} account(s) auto-detected in auth.json`,
+          badges: [jsx(Badge, { tone: 'green', dot: true, children: 'Linked' }, 'lk')],
+          usage: jsx('div', { className: 'al-faint', children: p.accounts.map(a => `${a.label} (${a.status})`).join(' · ') })
+        }, p.provider)) })
+      ] }) : null,
+      pinnedSessions.length ? jsxs('section', { className: 'al-section', 'aria-label': 'Per-chat account pins', children: [
+        jsxs('div', { className: 'al-section-head', children: [
+          jsx('h2', { className: 'al-h2', children: 'Per-chat account pins' }),
+          jsx('div', { className: 'al-faint', children: 'Pinned chats run on their chosen account in parallel and auto-failover if that account hits its limit.' })
+        ] }),
+        jsx('div', { className: 'al-grid', children: pinnedSessions.map(item => jsxs('div', { className: 'al-panel', style: { marginTop: 0 }, children: [
+          jsxs('div', { children: [
+            jsx('div', { style: { fontWeight: 600 }, children: `Chat ${item.sid}` }),
+            jsx('div', { className: 'al-faint', children: `${shortProviderTag(item.prov)} → Account ${item.acct}${item.rt?.failed_over ? ` · ⚡ Auto-failed over to ${item.rt.active}` : ''}` })
+          ] }),
+          jsx('button', {
+            type: 'button', className: 'al-btn', 'data-clear-session-binding': `${item.sid}:${item.prov}`,
+            disabled: bindMutation.isPending,
+            onClick: () => bindMutation.mutate({ storedSessionId: item.sid, sessionId: item.sid, provider: item.prov, account: null }),
+            children: 'Reset to Auto'
+          })
+        ] }, `${item.sid}:${item.prov}`)) })
+      ] }) : null
+    ] }),
+    jsx('footer', { className: 'al-footer', children: `${EFFECT} Existing agents and in-flight work are unaffected; no hot reload or restart is claimed. Read-only usage is cached for 30 seconds; reset times are shown in your local timezone.` })
+  ] });
+}
+function StatusChip({ ctx, runtime }) {
+  const scope = useValue(runtime.scope);
+  const query = useScopedQuery(ctx, runtime, scope, 'status');
+  const missing = isBackendNotFound(runtime, scope, query);
+  const reason = blocked(scope, query);
+  const label = missing
+    ? 'backend not installed'
+    : reason
+      ? (allowed(scope) ? 'unavailable / stale' : 'offline')
+      : query.data.mode === 'none'
+        ? 'no Codex linked'
+        : `Codex ${modeLabel(query.data.mode)}`;
+  return jsx('button', { type: 'button', style: { color: 'var(--ui-text-secondary)', padding: '0 6px' },
+    title: missing ? 'Install accounts-limits on the gateway host' : (reason || 'Open Accounts & Limits'), onClick: () => host.navigate(PATH),
+    children: `Accounts · ${label}` });
+}
+function PageRoot({ ctx, runtime }) {
+  const scope = useValue(runtime.scope);
+  // Remount mutation state on source/profile changes, including switch-away-and-back.
+  return jsx(AccountsPage, { ctx, runtime, scope }, scopeKey(scope));
+}
+export default {
+  id: 'accounts-limits', name: 'Accounts & Limits', defaultEnabled: false,
+  register(ctx) {
+    const read = () => ({ profile: host.state.profile.get(), connectionId: host.state.connectionId.get() });
+    const runtime = { alive: true, emptyAtom: atom(null), backendMissing: atom(null), scope: atom({ ...read(), epoch: 0, routeVerified: false, targetProfile: null }), pending: atom(false), message: atom(null), usageControls: atom({ key: '', details: {}, expanded: {} }), agyStopWorkers: atom(false) };
+    const resolveRoutes = async () => {
+      const captured = runtime.scope.get();
+      try {
+        const routes = await host.profileRoutes();
+        if (runtime.alive && scopeKey(runtime.scope.get()) === scopeKey(captured)) {
+          const route = findRoute(captured, routes);
+          runtime.scope.set({ ...captured, routeVerified: Boolean(route), targetProfile: route?.targetProfile ?? null });
+        }
+      } catch {
+        if (runtime.alive && scopeKey(runtime.scope.get()) === scopeKey(captured)) runtime.scope.set({ ...captured, routeVerified: false, targetProfile: null });
+      }
+    };
+    const update = () => {
+      const previous = runtime.scope.get(), next = read();
+      if (previous.profile !== next.profile || previous.connectionId !== next.connectionId) {
+        runtime.backendMissing.set(null);
+        runtime.scope.set({ ...next, epoch: previous.epoch + 1, routeVerified: false, targetProfile: null });
+        void resolveRoutes();
+      }
+    };
+    void resolveRoutes();
+    ctx.onDispose(host.state.profile.listen(update));
+    ctx.onDispose(host.state.connectionId.listen(update));
+    ctx.onDispose(() => { runtime.alive = false; });
+    const entries = [
+      { id: 'page', area: ROUTES_AREA, title: 'Accounts & Limits', data: { path: PATH }, render: () => jsx(PageRoot, { ctx, runtime }) },
+      { id: 'nav', area: SIDEBAR_NAV_AREA, data: { path: PATH, label: 'Accounts & Limits', codicon: 'account' } },
+      { id: 'status', area: STATUSBAR_AREAS.right, order: 125, render: () => jsx(StatusChip, { ctx, runtime }) },
+      { id: 'open', area: PALETTE_AREA, data: { id: 'accounts-limits.open', label: 'Open Accounts & Limits', keywords: ['accounts', 'limits', 'usage', 'pool'], run: () => host.navigate(PATH) } }
+    ];
+    if (COMPOSER_AREAS?.actions) {
+      entries.push({ id: 'composer-account', area: COMPOSER_AREAS.actions, order: 40, render: () => jsx(ComposerAccountControl, { ctx, runtime }) });
+    }
+    if (SESSION_ROW_AREAS?.trailing) {
+      entries.push({ id: 'session-account-badge', area: SESSION_ROW_AREAS.trailing, order: 50, data: { render: ({ sessionId }) => jsx(SessionAccountBadge, { ctx, runtime, sessionId }) } });
+    }
+    ctx.registerMany(entries);
+  }
+};

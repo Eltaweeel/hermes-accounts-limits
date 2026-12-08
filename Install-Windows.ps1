@@ -1,0 +1,52 @@
+[CmdletBinding()]
+param(
+    [string]$HermesHome = $(if ($env:HERMES_HOME) { $env:HERMES_HOME } else { Join-Path $env:USERPROFILE '.hermes' }),
+    [switch]$DesktopOnly,
+    [switch]$SkipEnable
+)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$DesktopDir = Join-Path $HermesHome 'desktop-plugins\accounts-limits'
+
+New-Item -ItemType Directory -Force -Path $DesktopDir | Out-Null
+Copy-Item -Force (Join-Path $ScriptDir 'plugin.yaml') (Join-Path $DesktopDir 'plugin.yaml')
+Copy-Item -Force (Join-Path $ScriptDir 'desktop\plugin.js') (Join-Path $DesktopDir 'plugin.js')
+Write-Host "Installed Accounts & Limits Desktop UI to $DesktopDir"
+
+$FullInstalled = $false
+$HasBackend = (Test-Path (Join-Path $ScriptDir 'dashboard\plugin_api.py')) -and (Test-Path (Join-Path $ScriptDir 'plugin_init.py'))
+if ($HasBackend -and -not $DesktopOnly) {
+    $PluginDir = Join-Path $HermesHome 'plugins\accounts-limits'
+    $DashDir = Join-Path $PluginDir 'dashboard'
+    $UiDir = Join-Path $PluginDir 'desktop'
+    New-Item -ItemType Directory -Force -Path $DashDir, $UiDir | Out-Null
+    Copy-Item -Force (Join-Path $ScriptDir 'plugin.yaml') (Join-Path $PluginDir 'plugin.yaml')
+    Copy-Item -Force (Join-Path $ScriptDir '__init__.py') (Join-Path $PluginDir '__init__.py')
+    Copy-Item -Force (Join-Path $ScriptDir 'plugin_init.py') (Join-Path $PluginDir 'plugin_init.py')
+    Copy-Item -Force (Join-Path $ScriptDir 'dashboard\*') $DashDir
+    Copy-Item -Force (Join-Path $ScriptDir 'desktop\plugin.js') (Join-Path $UiDir 'plugin.js')
+    $FullInstalled = $true
+    Write-Host "Installed Accounts & Limits full Hermes plugin to $PluginDir"
+}
+
+if ($FullInstalled -and -not $SkipEnable) {
+    $hermesCmd = Get-Command hermes -ErrorAction SilentlyContinue
+    if ($hermesCmd) {
+        $prevHome = $env:HERMES_HOME
+        try {
+            $env:HERMES_HOME = $HermesHome
+            & $hermesCmd.Source plugins enable accounts-limits | Out-Null
+            Write-Host "Enabled accounts-limits via 'hermes plugins enable accounts-limits'."
+        } catch {
+            Write-Host "Note: Run 'hermes plugins enable accounts-limits' to enable the backend plugin in Hermes."
+        } finally {
+            $env:HERMES_HOME = $prevHome
+        }
+    } else {
+        Write-Host "Note: Run 'hermes plugins enable accounts-limits' on your Hermes host to enable the backend plugin."
+    }
+}
+
+Write-Host "Next: In Hermes Desktop press Ctrl+K and run 'Reload desktop plugins', then enable 'Accounts & Limits' in Settings -> Plugins (and restart your Hermes dashboard/gateway if installed locally)."

@@ -1,0 +1,580 @@
+// Mocked SDK/React hook + element-tree tests; NOT Electron or real React Query.
+// Run: node --experimental-vm-modules --test tests/frontend.test.mjs
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import vm from 'node:vm';
+
+function atom(value) {
+  const listeners = new Set();
+  return { get: () => value, set(next) { value = next; for (const fn of listeners) fn(next); },
+    listen(fn) { listeners.add(fn); return () => listeners.delete(fn); } };
+}
+const now = Date.now();
+const status = (extra = {}) => ({ profile: 'default', mode: 'pool_ab', strategy: 'round_robin',
+  fetched_at: new Date(now).toISOString(), revision: 'r1', accounts: [
+    {key:'A', id:'public-a', label:'Account A', status:'ready', unexpected:false, cooldown_until:null},
+    {key:'B', id:'public-b', label:'Account B', status:'cooldown', unexpected:false, cooldown_until:'2026-11-13T00:00:00Z'}
+  ], warnings: [], effect: 'New credential selections only; existing requests are not rebound.', ...extra });
+const flush = () => new Promise(resolve => setImmediate(resolve));
+async function load({routes, routePromise, waitRoutes=true} = {}) {
+  const source = await readFile(new URL('../desktop/plugin.js', import.meta.url), 'utf8');
+  const calls = [], registrations = [], disposers = [], queries = [], mutations = [], invalidations = [];
+  const host = {state:{profile:atom('default'),connectionId:atom('vps'),gateway:atom('open'),
+    focusedSessionId:atom('rt-sess-1'),focusedStoredSessionId:atom('stored-sess-1'),model:atom('gpt-6.2-sol')},
+    profileRoutes: async () => routePromise ? await routePromise : routes ?? [{profile:'default',targetProfile:'default',connectionId:'vps'}],
+    navigate: path => calls.push(['navigate',path])};
+  let queryResult = {data:status(),isError:false,isPending:false,isFetching:false};
+  let usageResult = {data:{fetched_at:new Date(now).toISOString(),accounts:[]}};
+  let agyResult = {data:undefined,isError:false,isFetching:false};
+  let accountsResult = {data:undefined,isError:false,isFetching:false};
+  const cache = new Map();
+  const client = {getQueryData: key => key.at(-1)==='status' ? queryResult.data : cache.get(JSON.stringify(key)) ?? usageResult.data,
+    setQueryData: (key, update) => {const id=JSON.stringify(key); cache.set(id,typeof update==='function'?update(cache.get(id) ?? usageResult.data):update);},
+    invalidateQueries: x => {invalidations.push(x); return Promise.resolve();}};
+  const element = (type, props, key) => ({type,props:props ?? {},key});
+  const DropdownMenu = ({ open, onOpenChange, children }) => ({
+    type: 'div',
+    props: { 'data-dropdown-root': 'true', 'data-open': String(Boolean(open)), onOpenChange, children }
+  });
+  const DropdownMenuTrigger = ({ asChild, children }) => children;
+  const DropdownMenuContent = props => ({ type: 'div', props: { role: 'menu', ...props } });
+  const DropdownMenuItem = ({ onSelect, children, ...rest }) => ({
+    type: 'button',
+    props: { type: 'button', role: 'menuitem', onSelect, onClick: onSelect, ...rest, children }
+  });
+  const DropdownMenuSeparator = props => ({ type: 'hr', props: { role: 'separator', ...props } });
+  const sdk = {host, atom, useValue: x => x.get(), useQueryClient: () => client,
+    DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator,
+    useQuery: options => {queries.push(options); const kind=options.queryKey.at(-1); return kind === 'usage'
+      ? usageResult : kind === 'agy' ? agyResult : kind === 'accounts' ? accountsResult : queryResult;},
+    useMutation: options => {mutations.push(options); return {isPending:false,mutate: async variables => {
+      try {const result = await options.mutationFn(variables); await options.onSuccess?.(result,variables);}
+      catch(error) {await options.onError?.(error,variables);}
+      finally {await options.onSettled?.(undefined,undefined,variables);}
+    }};}, ROUTES_AREA:'routes',SIDEBAR_NAV_AREA:'sidebar.nav',STATUSBAR_AREAS:{right:'statusBar.right'},PALETTE_AREA:'palette',
+    COMPOSER_AREAS:{actions:'composer.actions'},SESSION_ROW_AREAS:{trailing:'sessionRow.trailing'}};
+  const hookSlots = [];
+  let hookCursor = 0;
+  const reactMock = {
+    useRef: value => {
+      const i = hookCursor++;
+      if (!(i in hookSlots)) hookSlots[i] = { current: value };
+      return hookSlots[i];
+    },
+    useState: init => {
+      const i = hookCursor++;
+      if (!(i in hookSlots)) hookSlots[i] = typeof init === 'function' ? init() : init;
+      return [hookSlots[i], next => { hookSlots[i] = typeof next === 'function' ? next(hookSlots[i]) : next; }];
+    },
+    useEffect: () => {},
+  };
+  const context = vm.createContext({console,Date,Map,Set,Number,JSON,Error,Object});
+  const modules = {'@hermes/plugin-sdk':sdk,'react':reactMock,
+    'react/jsx-runtime':{jsx:element,jsxs:element}};
+  const mod = new vm.SourceTextModule(source,{context});
+  await mod.link(spec => {assert.ok(modules[spec], `Forbidden import ${spec}`);
+    return new vm.SyntheticModule(Object.keys(modules[spec]),function(){for(const [k,v] of Object.entries(modules[spec]))this.setExport(k,v);},{context});});
+  await mod.evaluate();
+  const ctx = {registerMany: entries => registrations.push(...entries),register: entry => registrations.push(entry),
+    onDispose: fn => disposers.push(fn),rest: async (...args) => {calls.push(args); return status({revision:'r2'});}};
+  mod.namespace.default.register(ctx);
+  if(waitRoutes) await flush();
+  function expand(node) {if(Array.isArray(node))return node.flatMap(expand); if(!node || typeof node !== 'object')return node;
+    if(typeof node.type === 'function')return expand(node.type(node.props));
+    return {...node,props:{...node.props,children:expand(node.props.children)}};}
+  const render = (area, props) => {
+    hookCursor = 0;
+    const reg = registrations.find(x=>x.area===area);
+    const fn = reg.render ?? reg.data?.render;
+    return expand(fn(props));
+  };
+  return {api:mod.namespace,host,ctx,calls,registrations,queries,mutations,invalidations,render,disposers,
+    client,cache,setStatus: value => {queryResult = value;}, setUsage: value => {usageResult = value;}, setAgy: value => {agyResult = value;}, setAccounts: value => {accountsResult = value;}};
+}
+function nodes(tree) {if(Array.isArray(tree))return tree.flatMap(nodes); if(!tree || typeof tree!=='object')return [];
+  return [tree,...nodes(tree.props?.children)];}
+const text = tree => JSON.stringify(tree);
+
+test('usage reads allow bounded multi-provider latency without shortening to 30 seconds',async()=>{
+  const h=await load();h.render('routes');h.ctx.rest=async(path,options)=>{h.calls.push([path,options]);return {accounts:[]};};
+  await h.queries.find(q=>q.queryKey.at(-1)==='usage').queryFn();
+  // Two sequential Antigravity /usage reads (30s each, bounded) plus Codex/Claude.
+  assert.equal(h.calls[0][1].timeoutMs,90000);
+});
+
+test('async route inventory stays disabled until resolved and fails closed',async()=>{
+  let resolve;const h=await load({routePromise:new Promise(r=>resolve=r),waitRoutes:false});
+  assert.doesNotThrow(()=>h.render('routes'));
+  assert.ok(nodes(h.render('routes')).filter(n=>n.props['data-mode']).every(n=>n.props.disabled));
+  resolve([{profile:'default',targetProfile:'default',connectionId:'vps'}]);await flush();
+  assert.ok(nodes(h.render('routes')).filter(n=>n.props['data-mode']).every(n=>!n.props.disabled));
+  let reject;const j=await load({routePromise:new Promise((r,e)=>reject=e),waitRoutes:false});
+  reject(new Error('inventory offline'));await flush();
+  assert.ok(nodes(j.render('routes')).filter(n=>n.props['data-mode']).every(n=>n.props.disabled));
+});
+test('route remap is revalidated asynchronously before dispatch',async()=>{
+  const h=await load();const button=nodes(h.render('routes')).find(n=>n.props['data-mode']);
+  h.host.profileRoutes=async()=>[{profile:'default',targetProfile:'private',connectionId:'vps'}];
+  await button.props.onClick();assert.equal(h.calls.length,0);
+  assert.ok(nodes(h.render('routes')).filter(n=>n.props['data-mode']).every(n=>n.props.disabled));
+});
+test('ABA during route lookup prevents REST dispatch',async()=>{
+  const h=await load();let release;h.host.profileRoutes=()=>new Promise(r=>release=r);
+  const pending=nodes(h.render('routes')).find(n=>n.props['data-mode']).props.onClick();
+  h.host.profileRoutes=async()=>[{profile:'default',targetProfile:'default',connectionId:'vps'}];
+  h.host.state.connectionId.set('elsewhere');h.host.state.connectionId.set('vps');
+  release([{profile:'default',targetProfile:'default',connectionId:'vps'}]);await pending;
+  assert.equal(h.calls.length,0);
+});
+test('registers native page, sidebar, status chip, palette, composer account selector and session row badge',async()=>{
+  const h=await load(); assert.equal(h.registrations.length,6);
+  assert.equal(h.registrations.find(x=>x.area==='sidebar.nav').data.label,'Accounts & Limits');
+  assert.ok(h.registrations.find(x=>x.area==='composer.actions'));
+  assert.ok(h.registrations.find(x=>x.area==='sessionRow.trailing')?.data?.render);
+  h.registrations.find(x=>x.area==='palette').data.run();
+  h.render('statusBar.right').props.onClick();
+  assert.deepEqual(h.calls,[['navigate','/accounts-limits'],['navigate','/accounts-limits']]);
+});
+test('pure status uses 70/30 weighted pool label; finite bounded numeric usage only',async()=>{
+  const {api}=await load(); assert.match(api.modeLabel('pool_ab'),/70\/30/);
+  assert.match(api.modeLabel('pool_ba'),/70\/30/);
+  assert.equal(api.percent(0),0); assert.equal(api.percent(100),100); assert.equal(api.percent(42.5),42.5);
+  for(const x of [null,undefined,NaN,Infinity,-1,101,'30']) assert.equal(api.percent(x),null);
+  assert.equal(api.isStale('bad',60000,now),true);
+  assert.equal(api.isStale(new Date(now-60001).toISOString(),60000,now),true);
+});
+test('page has exactly four mode controls, metadata, cooldown and effect footer',async()=>{
+  const h=await load(), tree=h.render('routes');
+  assert.equal(nodes(tree).filter(n=>n.props['data-mode']).length,4);
+  assert.match(text(tree),/public-a/); assert.match(text(tree),/cooldown/);
+  assert.match(text(tree),/existing requests are not rebound/);
+  assert.ok(h.queries.find(q=>q.queryKey.at(-1)==='status').refetchInterval>=15000);
+  assert.equal(h.queries.find(q=>q.queryKey.at(-1)==='usage').refetchInterval,30000);
+});
+test('targeted refresh merges only its account and guards duplicate clicks',async()=>{
+  const h=await load();h.setUsage({data:{accounts:[{key:'A',label:'A',fetched_at:'2026-01-01T00:00:00Z'},{key:'B',label:'B',fetched_at:'2026-01-01T00:00:00Z'}]}});
+  let release;h.ctx.rest=(path,options)=>{h.calls.push([path,options]);return new Promise(r=>release=r);};
+  const buttons=nodes(h.render('routes')).filter(n=>n.props['data-refresh']);
+  const a=buttons.find(n=>n.props['data-refresh']==='A');assert.ok(a);
+  const first=a.props.onClick();a.props.onClick();await flush();assert.equal(h.calls.length,1);
+  assert.equal(h.calls[0][0],'/usage?account=A&refresh=true');
+  release({fetched_at:new Date(now).toISOString(),accounts:[{key:'A',label:'A fresh',fetched_at:new Date(now).toISOString()}]});await first;
+  const cached=h.client.getQueryData(h.queries.find(q=>q.queryKey.at(-1)==='usage').queryKey);
+  assert.equal(cached.accounts.find(x=>x.key==='B').label,'B');
+  assert.equal(cached.accounts.find(x=>x.key==='A').label,'A fresh');
+});
+test('targeted failures retain cached rows and expose error; More info reads unavailable account',async()=>{
+  const h=await load();h.setUsage({data:{accounts:[{key:'B',label:'Old B',available:false,fetched_at:new Date(now).toISOString()}]}});
+  h.ctx.rest=async(path)=>{h.calls.push([path]);throw new Error('PRIVATE');};
+  const more=nodes(h.render('routes')).find(n=>n.props['data-more']==='B');await more.props.onClick();
+  assert.equal(h.calls[0][0],'/usage?account=B&refresh=true');
+  const tree=h.render('routes');assert.match(text(tree),/Refresh failed/);assert.match(text(tree),/Old B/);
+  assert.doesNotMatch(text(tree),/PRIVATE/);assert.match(text(tree),/Last updated/);
+});
+test('targeted response is discarded after ABA or disposal',async()=>{
+  for(const dispose of [false,true]) {
+    const h=await load();let release;h.ctx.rest=()=>new Promise(r=>release=r);
+    const refresh=nodes(h.render('routes')).find(n=>n.props['data-refresh']==='A').props.onClick();await flush();
+    if(dispose)for(const fn of h.disposers)fn();
+    else {h.host.state.connectionId.set('other');h.host.state.connectionId.set('vps');}
+    release({accounts:[{key:'A',label:'Wrong',fetched_at:new Date(now).toISOString()}]});await refresh;
+    assert.equal(h.cache.size,0);
+  }
+});
+test('older poll cannot overwrite newer targeted result',async()=>{
+  const h=await load();h.render('routes');const q=h.queries.find(x=>x.queryKey.at(-1)==='usage');
+  let finish;h.ctx.rest=()=>new Promise(r=>finish=r);const poll=q.queryFn();await flush();
+  h.client.setQueryData(q.queryKey,{accounts:[{key:'A',fetched_at:'2026-11-12T10:00:00Z'}]});
+  finish({fetched_at:'2026-11-12T09:00:00Z',accounts:[{key:'A',fetched_at:'2026-11-12T09:00:00Z'}]});await poll;
+  assert.equal(h.client.getQueryData(q.queryKey).accounts[0].fetched_at,'2026-11-12T10:00:00Z');
+});
+test('query settlement merges again against newer targeted cache',async()=>{
+  const h=await load();h.render('routes');const q=h.queries.find(x=>x.queryKey.at(-1)==='usage');
+  assert.equal(typeof q.structuralSharing,'function');
+  const settled=q.structuralSharing({accounts:[{key:'A',label:'new targeted',fetched_at:'2026-11-12T10:00:00Z'}]}, {accounts:[{key:'A',label:'old poll',fetched_at:'2026-11-12T09:00:00Z'},{key:'B',label:'B',fetched_at:'2026-11-12T09:00:00Z'}]});
+  assert.equal(settled.accounts.find(r=>r.key==='A').label,'new targeted');
+  assert.equal(settled.accounts.find(r=>r.key==='B').label,'B');
+});
+test('status chip polls metadata only; query identity includes connection and profile',async()=>{
+  const h=await load(); h.render('statusBar.right'); assert.equal(h.queries.length,1);
+  assert.ok(h.queries[0].queryKey.includes('vps')); assert.ok(h.queries[0].queryKey.includes('default'));
+});
+test('wrong profile and missing connection disable reads and writes',async()=>{
+  for(const field of ['profile','connectionId']) {const h=await load();h.host.state[field].set(field==='profile'?'other':null);
+    const tree=h.render('routes'); assert.ok(h.queries.every(q=>q.enabled===false));
+    assert.ok(nodes(tree).filter(n=>n.props['data-mode']).every(n=>n.props.disabled));}
+});
+test('warnings, unexpected credentials, bad profile, stale and failed reads block writes',async()=>{
+  const variants=[{data:status({warnings:['Inspect credentials']})},{data:status({accounts:[{unexpected:true}]})},
+    {data:status({profile:'other'})},{data:status({fetched_at:'bad'})},{data:status(),isError:true,error:new Error('Offline')}];
+  for(const value of variants){const h=await load();h.setStatus(value);const tree=h.render('routes');
+    assert.ok(nodes(tree).filter(n=>n.props['data-mode']).every(n=>n.props.disabled));}
+});
+test('callback posts exact revision and mode once while concurrent clicks are pending',async()=>{
+  const h=await load();let release;h.ctx.rest=(...args)=>{h.calls.push(args);return new Promise(r=>{release=r;});};
+  const buttons=nodes(h.render('routes')).filter(n=>n.props['data-mode']);
+  const first=buttons[0].props.onClick();await flush();const second=buttons[1].props.onClick();await flush();
+  assert.equal(h.calls.length,1);assert.equal(h.calls[0][0],'/mode');assert.equal(h.calls[0][1].method,'POST');
+  assert.equal(h.calls[0][1].body.revision,'r1');assert.equal(h.calls[0][1].body.mode,buttons[0].props['data-mode']);
+  release(status({revision:'r2'}));await Promise.all([first,second]);assert.ok(h.invalidations.length>0);
+});
+test('switching route before callback prevents REST; switched response has no UI effects, including ABA',async()=>{
+  const h=await load();const button=nodes(h.render('routes')).find(n=>n.props['data-mode']);
+  h.host.state.connectionId.set('elsewhere');await button.props.onClick();assert.equal(h.calls.length,0);
+  const j=await load();let release;j.ctx.rest=()=>new Promise(r=>{release=r;});
+  const pending=nodes(j.render('routes')).find(n=>n.props['data-mode']).props.onClick();await flush();
+  j.host.state.connectionId.set('elsewhere');j.host.state.connectionId.set('vps');release(status());await pending;
+  assert.equal(j.invalidations.length,0);
+});
+test('changed revision is refused before REST and 409 refreshes only original current scope',async()=>{
+  const h=await load();const button=nodes(h.render('routes')).find(n=>n.props['data-mode']);
+  h.setStatus({data:status({revision:'new'})});await button.props.onClick();assert.equal(h.calls.length,0);
+  const j=await load();j.ctx.rest=async()=>{throw Object.assign(new Error('Conflict'),{status:409});};
+  await nodes(j.render('routes')).find(n=>n.props['data-mode']).props.onClick();assert.ok(j.invalidations.length>0);
+});
+test('scoped query refuses old route and validates backend status profile',async()=>{
+  const h=await load();h.render('routes');const q=h.queries[0];h.host.state.profile.set('other');
+  await assert.rejects(q.queryFn(),/scope|route/i);assert.equal(h.calls.length,0);
+  const j=await load();j.ctx.rest=async()=>status({profile:'other'});j.render('routes');
+  await assert.rejects(j.queries[0].queryFn(),/profile/i);
+});
+test('usage rendering shows A/B/Claude, stale/unavailable, and bars only for valid percentages',async()=>{
+  const h=await load();h.setUsage({isError:true,data:{fetched_at:'invalid',accounts:[
+    {key:'A',label:'A',available:true,plan:'Test',fetched_at:new Date(now).toISOString(),windows:[
+      {label:'5h',used_percent:25,resets_at:'2026-11-13T00:00:00Z',scope:'account'},
+      {label:'week',used_percent:'50',resets_at:null,scope:'account'},
+      {label:'bad',used_percent:101,resets_at:null,scope:'account'}]},
+    {key:'B',label:'B',available:false,unavailable_reason:'Provider offline',fetched_at:'bad',windows:[]},
+    {key:'claude',label:'Claude',available:true,plan:null,fetched_at:'bad',windows:[{label:'week',used_percent:null}]}
+  ]}});
+  const tree=h.render('routes');const bars=nodes(tree).filter(n=>n.props.role==='progressbar');
+  // Only the valid numeric window gets a bar; it shows remaining (100-25).
+  assert.equal(bars.length,1);assert.equal(bars[0].props['aria-valuenow'],75);assert.equal(bars[0].props['aria-valuemax'],100);
+  for(const expected of [/Claude/,/Unknown/,/Provider offline/,/stale/,/Usage request failed/,/75% left/,/25% used/]) assert.match(text(tree),expected);
+});
+test('Antigravity subscription displays four grouped quotas and scoped refresh',async()=>{
+  const h=await load();h.setUsage({data:{fetched_at:new Date(now).toISOString(),accounts:[
+    {key:'antigravity-A',label:'Antigravity A (main) · live',available:true,plan:null,
+      fetched_at:new Date(now).toISOString(),cache_age_seconds:12,refresh_coalesced:true,
+      windows:['Gemini Models','Claude and GPT models'].flatMap(group=>['Weekly Limit Remaining','Five Hour Limit Remaining'].map(label=>({label:`${group} · ${label}`,used_percent:25,remaining_percent:75,scope:'antigravity-subscription',resets_at:'2026-11-24T18:34:05+00:00'})))}
+  ]}});
+  const tree=h.render('routes');
+  const bars=nodes(tree).filter(n=>n.props.role==='progressbar');assert.equal(bars.length,4);
+  assert.ok(bars.every(n=>n.props['aria-valuenow']===75));
+  for(const phrase of [/75% left/,/Gemini · Weekly/,/Claude & GPT · 5-hour/,/AI Studio\/API billing/,/cache age 12s/,/refresh coalesced/])assert.match(text(tree),phrase);
+  h.ctx.rest=async(path,options)=>{h.calls.push([path,options]);return {accounts:[{key:'antigravity-A',available:false,windows:[],fetched_at:new Date(now).toISOString()}]};};
+  await nodes(tree).find(n=>n.props['data-refresh']==='antigravity-A').props.onClick();
+  assert.equal(h.calls[0][0],'/usage?account=antigravity-A&refresh=true');
+  assert.match(text(tree),/local timezone/i);
+});
+test('ambiguous or unmapped routes fail closed while non-default verified profiles work',async()=>{
+  for(const routes of [[],
+    [{profile:'default',targetProfile:'default',connectionId:'vps'},{profile:'default',targetProfile:'default',connectionId:'vps'}]]){
+    const h=await load({routes});
+    const tree=h.render('routes');assert.ok(h.queries.every(q=>!q.enabled));
+    assert.ok(nodes(tree).filter(n=>n.props['data-mode']).every(n=>n.props.disabled));
+  }
+  // Non-default profile on another gateway/profile works when verified
+  const w=await load({routes:[{profile:'work',targetProfile:'work',connectionId:'team-gw'}]});
+  w.host.state.connectionId.set('team-gw');w.host.state.profile.set('work');
+  await flush();
+  w.setStatus({data:status({profile:'work'}),isError:false,isPending:false,isFetching:false});
+  const wTree=w.render('routes');
+  assert.ok(nodes(wTree).filter(n=>n.props['data-mode']).every(n=>!n.props.disabled));
+});
+test('mutation failure is visible without raw backend body, success includes limited effect',async()=>{
+  const h=await load();h.ctx.rest=async()=>{throw Object.assign(new Error('PRIVATE RAW BODY'),{status:403});};
+  await nodes(h.render('routes')).find(n=>n.props['data-mode']).props.onClick();
+  assert.match(text(h.render('routes')),/Mode change refused/);assert.doesNotMatch(text(h.render('routes')),/PRIVATE RAW BODY/);
+  const j=await load();await nodes(j.render('routes')).find(n=>n.props['data-mode']).props.onClick();
+  assert.match(text(j.render('routes')),/Mode saved for new credential selections/);
+});
+test('inflight reads and mutation completion are suppressed after plugin disposal',async()=>{
+  const h=await load();let release;h.ctx.rest=()=>new Promise(r=>{release=r;});h.render('routes');
+  const read=h.queries[0].queryFn();await flush();for(const dispose of h.disposers)dispose();release(status());
+  await assert.rejects(read,/scope|route/i);
+  const j=await load();let saved;j.ctx.rest=()=>new Promise(r=>{saved=r;});
+  const pending=nodes(j.render('routes')).find(n=>n.props['data-mode']).props.onClick();await flush();
+  for(const dispose of j.disposers)dispose();saved(status());await pending;assert.equal(j.invalidations.length,0);
+});
+
+const agyStatus=(extra={})=>({profile:'default',active:'A',revision:'g1',fetched_at:new Date(now).toISOString(),workers_running:0,warnings:[],
+  accounts:[{key:'A',saved:true,live:true,role:'main'},{key:'B',saved:true,live:false,role:'secondary'}],...extra});
+test('Antigravity section polls its own scoped status and validates profile',async()=>{
+  const h=await load();h.render('routes');
+  const q=h.queries.find(x=>x.queryKey.at(-1)==='agy');
+  assert.ok(q.queryKey.includes('vps')&&q.queryKey.includes('default'));
+  assert.equal(q.refetchInterval,15000);
+  h.ctx.rest=async(path,options)=>{h.calls.push([path,options]);return agyStatus();};
+  const data=await q.queryFn();assert.equal(h.calls[0][0],'/antigravity/accounts');assert.equal(data.active,'A');
+  h.ctx.rest=async()=>({profile:'other'});await assert.rejects(q.queryFn());
+});
+test('switch posts exact account and revision; live account button disabled',async()=>{
+  const h=await load();h.setAgy({data:agyStatus(),isError:false});
+  const tree=h.render('routes');
+  assert.match(text(tree),/Live account: Antigravity A \(main\)/);
+  const a=nodes(tree).find(n=>n.props['data-agy-select']==='A'),b=nodes(tree).find(n=>n.props['data-agy-select']==='B');
+  assert.equal(a.props.disabled,true);assert.equal(b.props.disabled,false);
+  h.ctx.rest=async(path,options)=>{h.calls.push([path,options]);return agyStatus({active:'B',revision:'g2'});};
+  await b.props.onClick();
+  const posts=h.calls.filter(c=>c[0]==='/antigravity/select');
+  assert.equal(posts.length,1);
+  assert.deepEqual(JSON.parse(JSON.stringify(posts[0][1].body)),{account:'B',revision:'g1',stop_workers:false});
+  const keys=h.invalidations.map(x=>x.queryKey.at(-1));assert.ok(keys.includes('agy')&&keys.includes('usage'));
+});
+test('running workers block switch until stop is explicitly ticked; missing login disables button',async()=>{
+  const h=await load();h.setAgy({data:agyStatus({workers_running:2,accounts:[{key:'A',saved:true,live:true},{key:'B',saved:false,live:false}]}),isError:false});
+  let tree=h.render('routes');
+  assert.match(text(tree),/2 Antigravity worker\(s\) running/);
+  const b=nodes(tree).find(n=>n.props['data-agy-select']==='B');assert.equal(b.props.disabled,true);assert.match(text(b),/no login saved/);
+  h.setAgy({data:agyStatus({workers_running:1}),isError:false});
+  tree=h.render('routes');
+  assert.equal(nodes(tree).find(n=>n.props['data-agy-select']==='B').props.disabled,true);
+  nodes(tree).find(n=>n.props['data-agy-stop']).props.onChange({target:{checked:true}});
+  tree=h.render('routes');
+  const ready=nodes(tree).find(n=>n.props['data-agy-select']==='B');assert.equal(ready.props.disabled,false);
+  h.ctx.rest=async(path,options)=>{h.calls.push([path,options]);return agyStatus({active:'B',stopped_workers:1});};
+  await ready.props.onClick();
+  assert.equal(JSON.parse(JSON.stringify(h.calls.find(c=>c[0]==='/antigravity/select')[1].body)).stop_workers,true);
+});
+test('old backend (agy status error) and wrong profile disable switching with explicit reason',async()=>{
+  const h=await load();h.setAgy({data:undefined,isError:true});
+  let tree=h.render('routes');
+  assert.match(text(tree),/backend may need the upgrade/);
+  assert.ok(nodes(tree).filter(n=>n.props['data-agy-select']).every(n=>n.props.disabled));
+  const w=await load();w.host.state.profile.set('other');w.setAgy({data:agyStatus(),isError:false});
+  tree=w.render('routes');
+  assert.ok(nodes(tree).filter(n=>n.props['data-agy-select']).every(n=>n.props.disabled));
+  assert.ok(w.queries.filter(q=>q.queryKey.at(-1)==='agy').every(q=>q.enabled===false));
+});
+test('switch 409 shows nothing-changed message without raw body',async()=>{
+  const h=await load();h.setAgy({data:agyStatus(),isError:false});
+  const tree=h.render('routes');
+  h.ctx.rest=async()=>{const e=new Error('SECRET backend detail');e.status=409;throw e;};
+  await nodes(tree).find(n=>n.props['data-agy-select']==='B').props.onClick();
+  const page=text(h.render('routes'));
+  assert.match(page,/Nothing was changed/);assert.doesNotMatch(page,/SECRET/);
+});
+test('localTime formats reset timestamps and handles bad input',async()=>{
+  const {api}=await load();
+  const formatted=api.localTime('2026-11-24T23:28:20+00:00');
+  assert.notEqual(formatted,'Unknown');
+  assert.match(formatted,/\d{2}:\d{2}/);
+  assert.equal(api.localTime('bad'),'Unknown');
+});
+
+test('Codex cards mark exactly which account is in use and switch with one click',async()=>{
+  const h=await load();h.setStatus({data:status({mode:'a_first',strategy:'fill_first',accounts:[
+    {key:'A',id:'public-a',label:'Account A',status:'ok',unexpected:false,cooldown_until:null},
+    {key:'B',id:'public-b',label:'Account B',status:'ok',unexpected:false,cooldown_until:null}]}),isError:false});
+  const tree=h.render('routes');
+  assert.match(text(tree),/Codex in use/);assert.match(text(tree),/Account A · Account A/);
+  const a=nodes(tree).find(n=>n.props['data-mode']==='a_first'),b=nodes(tree).find(n=>n.props['data-mode']==='b_first');
+  assert.equal(a.props['aria-pressed'],true);assert.match(text(a),/Using A first/);assert.match(text(b),/Use account B/);
+  await b.props.onClick();
+  const post=h.calls.find(c=>c[0]==='/mode');assert.equal(post[1].body.mode,'b_first');
+});
+test('codexRoles: fill_first picks first healthy, cooldown skipped; round_robin marks rotation',async()=>{
+  const {api}=await load();
+  const future=new Date(now+3600e3).toISOString();
+  assert.deepEqual({...api.codexRoles({strategy:'fill_first',accounts:[{key:'A',status:'ok'},{key:'B',status:'ok'}]},now)},{A:'in_use',B:'backup'});
+  assert.deepEqual({...api.codexRoles({strategy:'fill_first',accounts:[{key:'A',status:'ok',cooldown_until:future},{key:'B',status:'ok'}]},now)},{A:'cooldown',B:'in_use'});
+  assert.deepEqual({...api.codexRoles({strategy:'round_robin',accounts:[{key:'B',status:'ok'},{key:'A',status:'ok'}]},now)},{B:'rotation',A:'rotation'});
+});
+test('summary shows the live Antigravity account and resetLabel gives countdown',async()=>{
+  const h=await load();h.setAgy({data:agyStatus(),isError:false});
+  const tree=h.render('routes');assert.match(text(tree),/Antigravity live/);assert.match(text(tree),/Live · in use/);
+  const {api}=await load();
+  assert.match(api.resetLabel(new Date(now+90*60e3).toISOString(),now),/resets in 1h 30m/);
+  assert.match(api.resetLabel('bad',now),/Unknown/);
+});
+
+test('exhausted account gets Limit reached badge and is not shown as in use',async()=>{
+  const {api}=await load();
+  assert.equal(api.exhausted({available:true,windows:[{used_percent:100}]}),true);
+  assert.equal(api.exhausted({available:true,windows:[{used_percent:82}]}),false);
+  assert.deepEqual({...api.codexRoles({strategy:'fill_first',accounts:[{key:'A',status:'ok'},{key:'B',status:'ok'}]},now,new Set(['A']))},{A:'cooldown',B:'in_use'});
+  const h=await load();h.setUsage({data:{fetched_at:new Date(now).toISOString(),accounts:[{key:'B',label:'B',available:true,fetched_at:new Date(now).toISOString(),windows:[{label:'Weekly',used_percent:100}]}]}});
+  assert.match(text(h.render('routes')),/Limit reached/);
+});
+
+test('Antigravity pool buttons post /antigravity/mode, show rotating pill, and disable without both logins',async()=>{
+  const h=await load();h.setAgy({data:agyStatus({mode:'a_first',strategy:'fill_first'}),isError:false});
+  let tree=h.render('routes');
+  const poolAB=nodes(tree).find(n=>n.props['data-agy-mode']==='pool_ab');
+  const poolBA=nodes(tree).find(n=>n.props['data-agy-mode']==='pool_ba');
+  assert.ok(poolAB&&poolBA);assert.equal(poolAB.props.disabled,false);assert.equal(poolBA.props.disabled,false);
+  h.ctx.rest=async(path,options)=>{h.calls.push([path,options]);return agyStatus({mode:'pool_ab',strategy:'round_robin',revision:'g2'});};
+  await poolAB.props.onClick();
+  const post=h.calls.find(c=>c[0]==='/antigravity/mode');
+  assert.ok(post);
+  assert.deepEqual(JSON.parse(JSON.stringify(post[1].body)),{mode:'pool_ab',revision:'g1',stop_workers:false});
+  h.setAgy({data:agyStatus({mode:'pool_ab',strategy:'round_robin',revision:'g2'}),isError:false});
+  tree=h.render('routes');
+  assert.match(text(tree),/A \+ B \(70\/30 · A→B\)/);
+  assert.match(text(tree),/In rotation/);
+  assert.equal(nodes(tree).find(n=>n.props['data-agy-select']==='A').props.disabled,false);
+  h.setAgy({data:agyStatus({accounts:[{key:'A',saved:true,live:true,role:'main'},{key:'B',saved:false,live:false,role:'secondary'}]}),isError:false});
+  tree=h.render('routes');
+  assert.equal(nodes(tree).find(n=>n.props['data-agy-mode']==='pool_ab').props.disabled,true);
+  assert.equal(nodes(tree).find(n=>n.props['data-agy-mode']==='pool_ba').props.disabled,true);
+});
+
+test('Codex cards display Codex CLI slot readiness from cli_slots',async()=>{
+  const h=await load();h.setStatus({data:status({cli_slots:{A:{saved:true},B:{saved:false}}}),isError:false});
+  const page=text(h.render('routes'));
+  assert.match(page,/Codex CLI slot ready/);
+  assert.match(page,/Codex CLI slot missing/);
+});
+
+test('inferProviderFromModel maps Codex, Antigravity, and Claude models across linked providers',async()=>{
+  const {api}=await load();
+  const providers=[
+    {provider:'openai-codex',accounts:[{key:'A',label:'Primary'},{key:'B',label:'Secondary'}]},
+    {provider:'antigravity-subscription-directsdk',accounts:[{key:'A',label:'AGY A'},{key:'B',label:'AGY B'}]},
+    {provider:'claude-subscription-directsdk-experimental',accounts:[{key:'default',label:'Claude'}]},
+  ];
+  assert.equal(api.inferProviderFromModel('gpt-6.2-sol',providers),'openai-codex');
+  assert.equal(api.inferProviderFromModel('gemini-4-neon',providers),'antigravity-subscription-directsdk');
+  assert.equal(api.inferProviderFromModel('claude-opus-4-6',providers),'claude-subscription-directsdk-experimental');
+  assert.equal(api.inferProviderFromModel('unknown-model',providers),null);
+});
+
+test('composer account selector pins active chat via /session-binding and renders failover badge',async()=>{
+  const h=await load();
+  const catalog={
+    api_version:4, profile:'default', pool_ratio:[70,30],
+    providers:[
+      {provider:'openai-codex',label:'OpenAI Codex',mode:'pool_ba',accounts:[
+        {key:'A',label:'acct-primary',status:'cooldown'},
+        {key:'B',label:'acct-secondary',status:'ok'}
+      ]},
+      {provider:'antigravity-subscription-directsdk',label:'Antigravity (Google)',mode:'a_first',accounts:[
+        {key:'A',label:'Antigravity A',status:'ok'},
+        {key:'B',label:'Antigravity B',status:'ok'}
+      ]}
+    ],
+    bindings:{'stored-sess-1':{providers:{'openai-codex':'A'}}},
+    runtime:{'stored-sess-1':{'openai-codex':{pinned:'A',active:'B',failed_over:true,reason:'Pinned A hit limit; auto-failed over to B.'}}}
+  };
+  h.setAccounts({data:catalog,isError:false,isFetching:false});
+  const composer=h.render('composer.actions');
+  const styleNode=nodes(composer).find(n=>n.type==='style');
+  assert.ok(styleNode,'composer trigger injects theme CSS');
+  assert.match(String(styleNode.props.children),/--ui-text-primary/);
+  const ddRoot=nodes(composer).find(n=>n.props['data-dropdown-root']);
+  assert.ok(ddRoot,'uses native SDK DropdownMenu portal');
+  const trigger=nodes(composer).find(n=>n.props['data-chat-account-select']);
+  assert.ok(trigger);
+  assert.equal(trigger.type,'button','uses SDK DropdownMenu trigger button');
+  assert.equal(trigger.props['data-chat-account-value'],'openai-codex::A');
+  const failoverBadge=nodes(composer).find(n=>n.props['data-chat-failover-badge']);
+  assert.ok(failoverBadge);
+  assert.match(text(failoverBadge),/Failover → B/);
+  // Opening DropdownMenu renders portaled content with align=end, side=top, collisionPadding=8
+  h.ctx.rest=async(path,opts)=>{h.calls.push([path,opts]);return {ok:true};};
+  ddRoot.props.onOpenChange(true);
+  const openComposer=h.render('composer.actions');
+  const menu=nodes(openComposer).find(n=>n.props['data-chat-account-menu']);
+  assert.ok(menu,'SDK DropdownMenuContent renders');
+  assert.equal(menu.props.align,'end');
+  assert.equal(menu.props.side,'top');
+  assert.equal(menu.props.collisionPadding,8);
+  const optB=nodes(openComposer).find(n=>n.props['data-chat-account-option']==='openai-codex::B');
+  assert.ok(optB);
+  await optB.props.onSelect();
+  assert.equal(h.calls[0][0],'/session-binding');
+  assert.deepEqual(JSON.parse(JSON.stringify(h.calls[0][1].body)),{
+    session_id:'rt-sess-1',stored_session_id:'stored-sess-1',provider:'openai-codex',account:'B'
+  });
+  // Selecting Auto resets to Auto (account: null)
+  const optAuto=nodes(openComposer).find(n=>n.props['data-chat-account-option']==='');
+  assert.ok(optAuto);
+  await optAuto.props.onSelect();
+  assert.equal(h.calls[1][1].body.account,null);
+  // Sidebar badge renders failover pill for pinned session and null for unpinned
+  const badge=h.render('sessionRow.trailing',{sessionId:'stored-sess-1'});
+  assert.match(text(badge),/⚡ Codex A→B/);
+  assert.equal(h.render('sessionRow.trailing',{sessionId:'other-sess'}),null);
+  // AccountsPage lists active per-chat pin with Reset to Auto button
+  const page=h.render('routes');
+  const resetBtn=nodes(page).find(n=>n.props['data-clear-session-binding']==='stored-sess-1:openai-codex');
+  assert.ok(resetBtn);
+});
+
+test('errorStatus parses HTTP codes from Electron IPC serialized error messages',async()=>{
+  const {api}=await load();
+  assert.equal(api.errorStatus({status:409}),409);
+  assert.equal(api.errorStatus(new Error("Error invoking remote method 'hermes:api': Error: 403: {\"detail\":\"forbidden\"}")),403);
+  assert.equal(api.errorStatus(new Error('HTTP 422: Unprocessable Entity')),422);
+  assert.equal(api.errorStatus(new Error('Network failure')),undefined);
+});
+
+test('Codex recovery button posts /recover when has_pending_recovery is true',async()=>{
+  const h=await load();
+  h.setStatus({data:status({has_pending_recovery:true,warnings:['Previous routing update did not finish cleanly.']}),isError:false});
+  const tree=h.render('routes');
+  const btn=nodes(tree).find(n=>n.props['data-recover-pending']==='true');
+  assert.ok(btn,'renders pending recovery button');
+  h.ctx.rest=async(path,opts)=>{h.calls.push([path,opts]);return status({has_pending_recovery:false});};
+  await btn.props.onClick();
+  assert.equal(h.calls[0][0],'/recover');
+  assert.equal(h.calls[0][1].method,'POST');
+});
+
+test('Codex 3-account pool posts strategy+primary for C and supports dynamic modeLabel',async()=>{
+  const h=await load();
+  const three=status({
+    mode:'pool_a',strategy:'round_robin',primary:'A',
+    accounts:[
+      {key:'A',id:'id-a',label:'Account A',status:'ready',unexpected:false,cooldown_until:null},
+      {key:'B',id:'id-b',label:'Account B',status:'ready',unexpected:false,cooldown_until:null},
+      {key:'C',id:'id-c',label:'Account C',status:'ready',unexpected:false,cooldown_until:null}
+    ]
+  });
+  h.setStatus({data:three,isError:false});
+  const tree=h.render('routes');
+  const poolC=nodes(tree).find(n=>n.props['data-mode']==='pool_c');
+  assert.ok(poolC,'renders dynamic 3rd account pool button');
+  h.ctx.rest=async(path,opts)=>{h.calls.push([path,opts]);return status({...three,mode:'pool_c',primary:'C',revision:'r2'});};
+  await poolC.props.onClick();
+  assert.equal(h.calls[0][0],'/mode');
+  assert.deepEqual({...h.calls[0][1].body},{strategy:'round_robin',primary:'C',revision:'r1'});
+});
+
+test('AccountsPage shows runtime hooks warning when hooks are inactive or mismatched',async()=>{
+  const h=await load();
+  h.setStatus({data:status({plugin_version:'4.2.0',runtime_hooks:{installed:false,version_mismatch:false,stale:false}}),isError:false});
+  const tree1=h.render('routes');
+  const warn1=nodes(tree1).find(n=>n.props['data-hooks-warning']==='true');
+  assert.ok(warn1);
+  assert.match(text(warn1),/runtime hooks are not active/i);
+  h.setStatus({data:status({plugin_version:'4.2.0',runtime_hooks:{installed:true,plugin_version:'4.1.0',version_mismatch:true,stale:false}}),isError:false});
+  const tree2=h.render('routes');
+  const warn2=nodes(tree2).find(n=>n.props['data-hooks-warning']==='true');
+  assert.ok(warn2);
+  assert.match(text(warn2),/version mismatch/i);
+});
+
+test('ComposerAccountControl disables read-only providers with capabilities.pin === false',async()=>{
+  const h=await load();
+  h.setAccounts({data:{
+    api_version:4,profile:'default',pool_ratio:[70,30],
+    providers:[{
+      provider:'custom-readonly',label:'Read Only',mode:'a_first',
+      capabilities:{pin:false,pool:false},
+      accounts:[{key:'A',label:'RO Account',status:'ok'}]
+    }],
+    bindings:{},runtime:{}
+  },isError:false,isFetching:false});
+  const dd=nodes(h.render('composer.actions')).find(n=>n.props['data-dropdown-root']);
+  dd.props.onOpenChange(true);
+  const openTree=h.render('composer.actions');
+  const roOpt=nodes(openTree).find(n=>n.props['data-chat-account-option']==='custom-readonly::A');
+  assert.ok(roOpt);
+  assert.equal(roOpt.props.disabled,true);
+  assert.match(text(roOpt),/read-only/);
+  await roOpt.props.onSelect();
+  assert.equal(h.calls.length,0);
+});
