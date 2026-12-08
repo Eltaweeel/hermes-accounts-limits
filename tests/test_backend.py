@@ -14,8 +14,13 @@ class ControllerTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.home = Path(self.tmp.name)
+        self.fake_home = self.home / 'user-home'
+        (self.fake_home / '.claude').mkdir(parents=True)
+        (self.fake_home / '.claude.json').write_text(json.dumps({'oauthAccount': {'emailAddress': 'claude@example.com'}}))
         self.old_home = os.environ.get('HERMES_HOME')
+        self.old_user_home = os.environ.get('HOME')
         os.environ['HERMES_HOME'] = str(self.home)
+        os.environ['HOME'] = str(self.fake_home)
         self.config = self.home / 'config.yaml'
         self.config.write_text('credential_pool_strategies:\n  openai-codex: round_robin\nunrelated: preserve\n')
         self.rows = [dict(id='a',label='acct-primary',auth_type='oauth',priority=1,access_token='SECRET_A',refresh_token='REFRESH_A',last_status='ok'),dict(id='b',label='acct-secondary',auth_type='oauth',priority=0,access_token='SECRET_B',refresh_token='REFRESH_B',last_status='ok')]
@@ -32,6 +37,8 @@ class ControllerTests(unittest.TestCase):
     def tearDown(self):
         if self.old_home is None: os.environ.pop('HERMES_HOME',None)
         else: os.environ['HERMES_HOME']=self.old_home
+        if self.old_user_home is None: os.environ.pop('HOME',None)
+        else: os.environ['HOME']=self.old_user_home
         self.tmp.cleanup()
     def test_status_is_read_only_and_redacts_secrets(self):
         before={p.name:p.read_bytes() for p in [self.config,self.home/'auth.json']}
@@ -136,8 +143,8 @@ class ControllerTests(unittest.TestCase):
         homes=[]
         self.controller.fetch_antigravity=lambda home: (homes.append(str(home)) or {'windows':quota.parse_usage(weekly),'fetched_at':api.now_iso()})
         rows={r['key']:r for r in self.controller.usage()['accounts']}
-        # Live account A reads the live login (/root); B reads its isolated slot.
-        self.assertEqual(homes,['/root',str(self.controller.agy.root/'B')])
+        # Live account A reads the live login (live_home); B reads its isolated slot.
+        self.assertEqual(homes,[str(self.controller.agy.live_home),str(self.controller.agy.root/'B')])
         self.assertTrue(rows['antigravity-A']['live']);self.assertFalse(rows['antigravity-B']['live'])
         self.assertEqual(rows['antigravity']['agy_account'],'A')
         self.assertEqual(rows['antigravity']['windows'],rows['antigravity-A']['windows'])
