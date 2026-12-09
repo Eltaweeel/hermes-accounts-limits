@@ -1,7 +1,7 @@
 """Accounts & Limits plugin entrypoint.
 
 Delegates to plugin_init.py so git clones, ZIP installs, and ~/.hermes/plugins/accounts-limits
-all share the exact same v4.1 runtime hooks (principal dedupe, 70/30 weighted pool with
+all share the exact same v5.0 runtime hooks (principal dedupe, configurable weighted pool with
 5-hour clock priming, per-chat pinning, and automatic failover).
 """
 

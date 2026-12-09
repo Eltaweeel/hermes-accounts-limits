@@ -626,7 +626,7 @@ class ControllerTests(unittest.TestCase):
         with TestClient(app) as client:
             st=client.get('/status').json()
             self.assertIn('runtime_hooks',st)
-            self.assertEqual(st['plugin_version'],'4.2.0')
+            self.assertEqual(st['plugin_version'],'5.0.0')
             cat=client.get('/accounts').json()
             agy=next(p for p in cat['providers'] if p['provider']=='antigravity-subscription-directsdk')
             self.assertFalse(agy['capabilities']['pin'])

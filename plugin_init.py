@@ -1,11 +1,12 @@
-"""Accounts & Limits v4.2 runtime plugin.
+"""Accounts & Limits v5.0 runtime plugin.
 
 Installed at ~/.hermes/plugins/accounts-limits/__init__.py so it survives `hermes update`.
 Provides:
 1. Principal-based Codex deduplication (ignores duplicate-principal rows like device_code
    without deleting them from auth.json) across select, choose, and mid-turn _rotate_to.
-2. Clock-priming + 70/30 weighted pool routing for allowed round_robin providers
-   (default: openai-codex only; never hijacks OpenRouter/xAI/etc.).
+2. Clock-priming + user-configurable weighted pool routing (default 70/30, presets 50/50..90/10
+   or any 5-95% custom split) for allowed round_robin providers (default: openai-codex only;
+   never hijacks OpenRouter/xAI/etc.).
 3. Per-chat account pinning (keyed by stable row id with legacy slot-letter migration)
    and automatic failover + UI runtime badge recording.
 4. Seamless mid-session rebind at turn start without restarting the chat or desktop.

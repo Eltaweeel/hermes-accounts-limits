@@ -28,6 +28,8 @@ async function load({routes, routePromise, waitRoutes=true} = {}) {
   let usageResult = {data:{fetched_at:new Date(now).toISOString(),accounts:[]}};
   let agyResult = {data:undefined,isError:false,isFetching:false};
   let accountsResult = {data:undefined,isError:false,isFetching:false};
+  let analyticsSummaryResult = {data:undefined,isError:false,isLoading:false,isFetching:false};
+  let analyticsConfigResult = {data:undefined,isError:false,isLoading:false,isFetching:false};
   const cache = new Map();
   const client = {getQueryData: key => key.at(-1)==='status' ? queryResult.data : cache.get(JSON.stringify(key)) ?? usageResult.data,
     setQueryData: (key, update) => {const id=JSON.stringify(key); cache.set(id,typeof update==='function'?update(cache.get(id) ?? usageResult.data):update);},
@@ -46,7 +48,7 @@ async function load({routes, routePromise, waitRoutes=true} = {}) {
   const DropdownMenuSeparator = props => ({ type: 'hr', props: { role: 'separator', ...props } });
   const sdk = {host, atom, useValue: x => x.get(), useQueryClient: () => client,
     DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator,
-    useQuery: options => {queries.push(options); const kind=options.queryKey.at(-1); return kind === 'usage'
+    useQuery: options => {queries.push(options); const key=options.queryKey; if (key.includes('analytics-summary')) return analyticsSummaryResult; if (key.includes('analytics-config')) return analyticsConfigResult; const kind=key.at(-1); return kind === 'usage'
       ? usageResult : kind === 'agy' ? agyResult : kind === 'accounts' ? accountsResult : queryResult;},
     useMutation: options => {mutations.push(options); return {isPending:false,mutate: async variables => {
       try {const result = await options.mutationFn(variables); await options.onSuccess?.(result,variables);}
@@ -54,18 +56,22 @@ async function load({routes, routePromise, waitRoutes=true} = {}) {
       finally {await options.onSettled?.(undefined,undefined,variables);}
     }};}, ROUTES_AREA:'routes',SIDEBAR_NAV_AREA:'sidebar.nav',STATUSBAR_AREAS:{right:'statusBar.right'},PALETTE_AREA:'palette',
     COMPOSER_AREAS:{actions:'composer.actions'},SESSION_ROW_AREAS:{trailing:'sessionRow.trailing'}};
-  const hookSlots = [];
+  const hookStore = new Map();
+  let activeKey = 'root';
   let hookCursor = 0;
+  const getSlots = () => { if (!hookStore.has(activeKey)) hookStore.set(activeKey, []); return hookStore.get(activeKey); };
   const reactMock = {
     useRef: value => {
+      const slots = getSlots();
       const i = hookCursor++;
-      if (!(i in hookSlots)) hookSlots[i] = { current: value };
-      return hookSlots[i];
+      if (!(i in slots)) slots[i] = { current: value };
+      return slots[i];
     },
     useState: init => {
+      const slots = getSlots();
       const i = hookCursor++;
-      if (!(i in hookSlots)) hookSlots[i] = typeof init === 'function' ? init() : init;
-      return [hookSlots[i], next => { hookSlots[i] = typeof next === 'function' ? next(hookSlots[i]) : next; }];
+      if (!(i in slots)) slots[i] = typeof init === 'function' ? init() : init;
+      return [slots[i], next => { slots[i] = typeof next === 'function' ? next(slots[i]) : next; }];
     },
     useEffect: () => {},
   };
@@ -80,17 +86,18 @@ async function load({routes, routePromise, waitRoutes=true} = {}) {
     onDispose: fn => disposers.push(fn),rest: async (...args) => {calls.push(args); return status({revision:'r2'});}};
   mod.namespace.default.register(ctx);
   if(waitRoutes) await flush();
-  function expand(node) {if(Array.isArray(node))return node.flatMap(expand); if(!node || typeof node !== 'object')return node;
-    if(typeof node.type === 'function')return expand(node.type(node.props));
-    return {...node,props:{...node.props,children:expand(node.props.children)}};}
+  function expand(node, path = 'root') {if(Array.isArray(node))return node.flatMap((c,idx)=>expand(c,`${path}[${idx}]`)); if(!node || typeof node!=='object')return node;
+    if(typeof node.type === 'function'){const prevKey=activeKey,prevCursor=hookCursor,compPath=`${path}/${node.type.name||'anon'}:${node.key??''}`; activeKey=compPath; hookCursor=0; const out=node.type(node.props); activeKey=prevKey; hookCursor=prevCursor; return expand(out,compPath);}
+    return {...node,props:{...node.props,children:expand(node.props.children,path)}};}
   const render = (area, props) => {
+    activeKey = `area:${area}`;
     hookCursor = 0;
     const reg = registrations.find(x=>x.area===area);
     const fn = reg.render ?? reg.data?.render;
-    return expand(fn(props));
+    return expand(fn(props), `area:${area}`);
   };
   return {api:mod.namespace,host,ctx,calls,registrations,queries,mutations,invalidations,render,disposers,
-    client,cache,setStatus: value => {queryResult = value;}, setUsage: value => {usageResult = value;}, setAgy: value => {agyResult = value;}, setAccounts: value => {accountsResult = value;}};
+    client,cache,setStatus: value => {queryResult = value;}, setUsage: value => {usageResult = value;}, setAgy: value => {agyResult = value;}, setAccounts: value => {accountsResult = value;}, setAnalyticsSummary: value => {analyticsSummaryResult = value;}, setAnalyticsConfig: value => {analyticsConfigResult = value;}};
 }
 function nodes(tree) {if(Array.isArray(tree))return tree.flatMap(nodes); if(!tree || typeof tree!=='object')return [];
   return [tree,...nodes(tree.props?.children)];}
@@ -577,4 +584,77 @@ test('ComposerAccountControl disables read-only providers with capabilities.pin 
   assert.match(text(roOpt),/read-only/);
   await roOpt.props.onSelect();
   assert.equal(h.calls.length,0);
+});
+
+test('v5 helpers format pool ratios, USD, compact tokens, and 0..100 cache hit rates accurately',async()=>{
+  const h=await load();
+  assert.deepEqual([...h.api.normalizePoolRatio('60/40')],[60,40]);
+  assert.deepEqual([...h.api.normalizePoolRatio([50,50])],[50,50]);
+  assert.deepEqual([...h.api.normalizePoolRatio(null)],[70,30]);
+  assert.equal(h.api.formatRatio([80,20]),'80/20');
+  assert.equal(h.api.formatUsd(1234.567),'$1,234.57');
+  assert.equal(h.api.formatUsd(0.0042),'$0.0042');
+  assert.equal(h.api.formatCompactTokens(7_110_000_000),'7.11B');
+  assert.equal(h.api.formatCompactTokens(603_170_000),'603.17M');
+  assert.equal(h.api.formatCacheHitRate(96.23),'96.2%');
+  assert.equal(h.api.formatCacheHitRate(null),'—');
+});
+
+test('PoolRatioControl displays dynamic 60/40 ratio and posts POST /pool/ratio on preset click',async()=>{
+  const h=await load();
+  h.setStatus({data:status({plugin_version:'5.0.0',mode:'pool_ab',pool_ratio:[60,40]}),isError:false});
+  const tree=h.render('routes');
+  assert.match(text(tree),/60\/40/);
+  const chip=h.render('statusBar.right');
+  assert.match(text(chip),/60\/40/);
+  const btn50=nodes(tree).find(n=>n.props['data-provider']==='openai-codex'&&n.props['data-pool-ratio-preset']==='50/50');
+  assert.ok(btn50,'renders 50/50 preset button for Codex');
+  h.ctx.rest=async(path,opts)=>{h.calls.push([path,opts]);return {pool_ratio:[50,50],pool_config:{ratios:{'openai-codex':[50,50]}}};};
+  await btn50.props.onClick();
+  assert.equal(h.calls[0][0],'/pool/ratio');
+  assert.equal(h.calls[0][1].method,'POST');
+  assert.deepEqual({...h.calls[0][1].body},{provider:'openai-codex',primary_pct:50,secondary_pct:50});
+});
+
+test('Cost & Tokens (90d) tab renders KPIs, sources, models, unpriced badge, and saves *_per_m pricing config',async()=>{
+  const h=await load();
+  h.setAnalyticsSummary({data:{
+    window:'30d',time_zone:'Africa/Cairo',retention_days:92,
+    totals:{cost_usd:142.5,total_tokens:520_000_000,input_tokens:40_000_000,cached_input_tokens:450_000_000,cache_creation_tokens:20_000_000,output_tokens:10_000_000,cache_hit_rate:91.84,turns:412,usage_status:'partial'},
+    buckets:[{key:'2026-12-08',label:'Dec 8',cost_usd:80.5,total_tokens:300_000_000,input_tokens:20_000_000,cached_input_tokens:270_000_000,turns:210},{key:'2026-12-09',label:'Dec 9',cost_usd:62.0,total_tokens:220_000_000,input_tokens:20_000_000,cached_input_tokens:180_000_000,turns:202}],
+    by_source:[{id:'hermes',label:'Hermes Agent',installed:true,enabled:true,files_scanned:3,cost_usd:100.0,total_tokens:400_000_000,turns:300,cache_hit_rate:92.5},{id:'codex',label:'Codex CLI',installed:true,enabled:true,files_scanned:12,cost_usd:42.5,total_tokens:120_000_000,turns:112,cache_hit_rate:89.1}],
+    by_model:[{model:'gpt-5.4',sources:['hermes','codex'],turns:400,input_tokens:39_000_000,cached_input_tokens:450_000_000,output_tokens:9_000_000,cache_hit_rate:92.0,cost_usd:142.5,pricing_source:'default'},{model:'custom-x',sources:['hermes'],turns:12,input_tokens:1_000_000,cached_input_tokens:0,output_tokens:1_000_000,cache_hit_rate:0,cost_usd:0,pricing_source:'unpriced'}],
+    unpriced_models:['custom-x']
+  },isError:false,isLoading:false,isFetching:false});
+  h.setAnalyticsConfig({data:{
+    config:{retention_days:92,enabled_sources:{hermes:true,codex:true},model_aliases:{},custom_pricing:{},model_filter:{mode:'all',models:[]}},
+    sources:{hermes:{label:'Hermes Agent'},codex:{label:'Codex CLI'}},
+    retention_presets:[30,60,90,92,180,365,'unlimited']
+  },isError:false,isLoading:false,isFetching:false});
+
+  const tree1=h.render('routes');
+  const analyticsTab=nodes(tree1).find(n=>n.props['data-view-tab']==='analytics');
+  assert.ok(analyticsTab,'renders Cost & Tokens (90d) tab');
+  analyticsTab.props.onClick();
+
+  const tree2=h.render('routes');
+  const costKpi=nodes(tree2).find(n=>n.props['data-analytics-total-cost']==='true');
+  const hitKpi=nodes(tree2).find(n=>n.props['data-analytics-cache-hit']==='true');
+  assert.equal(text(costKpi).includes('$142.50'),true);
+  assert.equal(text(hitKpi).includes('91.8%'),true);
+  assert.ok(nodes(tree2).find(n=>n.props['data-source-card']==='hermes'));
+  assert.match(text(tree2),/Unpriced/);
+  assert.match(text(tree2),/custom-x/);
+
+  const settingsBtn=nodes(tree2).find(n=>n.props['data-analytics-settings-toggle']==='true');
+  settingsBtn.props.onClick();
+  const tree3=h.render('routes');
+  const saveBtn=nodes(tree3).find(n=>n.props['data-save-analytics-basic']==='true');
+  assert.ok(saveBtn,'renders analytics settings save button');
+  h.ctx.rest=async(path,opts)=>{h.calls.push([path,opts]);return {config:{retention_days:92,model_filter:{mode:'all',models:[]}}};};
+  saveBtn.props.onClick();
+  await flush();
+  assert.equal(h.calls[0][0],'/analytics/config');
+  assert.equal(h.calls[0][1].method,'POST');
+  assert.equal(h.calls[0][1].body.retention_days,92);
 });

@@ -1,4 +1,4 @@
-"""Accounts & Limits v4.2: credential metadata, routing controls, and live usage. No secrets in responses."""
+"""Accounts & Limits v5.0: credential metadata, configurable weighted pooling, live quotas & 90-day analytics. No secrets in responses."""
 
 import hashlib
 import importlib.util
@@ -16,7 +16,7 @@ import time
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, HTTPException, Request
@@ -37,8 +37,10 @@ AGY_EFFECT = 'Applies to new Antigravity workers. Running workers keep the previ
 _CANONICAL_RUNTIME_NAME = 'accounts_limits._runtime'
 _LEGACY_RUNTIME_NAME = 'account_controls_runtime'
 _QUOTA_MOD_NAME = 'accounts_limits._antigravity_quota'
+_ANALYTICS_MOD_NAME = 'accounts_limits._usage_analytics'
 _RUNTIME_MOD = None
 _QUOTA_MOD = None
+_ANALYTICS_MOD = None
 
 
 def _log_sanitized_error(context: str, exc: BaseException) -> str:
@@ -134,6 +136,31 @@ def _load_quota_module():
     return module
 
 
+def _load_analytics_module():
+    global _ANALYTICS_MOD
+    if _ANALYTICS_MOD is not None:
+        return _ANALYTICS_MOD
+    existing = sys.modules.get(_ANALYTICS_MOD_NAME)
+    if existing is not None:
+        _ANALYTICS_MOD = existing
+        return existing
+    # Ensure runtime module is loaded first so usage_analytics resolves it cleanly
+    _load_runtime_module()
+    a_path = Path(__file__).with_name('usage_analytics.py').resolve()
+    spec = importlib.util.spec_from_file_location(_ANALYTICS_MOD_NAME, a_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f'Unable to load analytics module from {a_path}')
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[_ANALYTICS_MOD_NAME] = module
+    try:
+        spec.loader.exec_module(module)
+    except Exception:
+        sys.modules.pop(_ANALYTICS_MOD_NAME, None)
+        raise
+    _ANALYTICS_MOD = module
+    return module
+
+
 def now_iso():
     return datetime.now(timezone.utc).isoformat()
 
@@ -182,6 +209,7 @@ class AgyAccounts:
     ):
         self.live_home = Path(live_home) if live_home is not None else Path.home()
         h_home = Path(hermes_home) if hermes_home is not None else _default_hermes_home()
+        self.hermes_home = h_home
         self.root = Path(root) if root is not None else h_home / 'account-controls' / 'antigravity' / 'accounts'
         self.live = Path(live) if live is not None else self.live_home / '.gemini' / 'antigravity-cli' / 'antigravity-oauth-token'
         self.backups = Path(backups) if backups is not None else h_home / 'account-controls' / 'antigravity' / 'backups'
@@ -264,18 +292,24 @@ class AgyAccounts:
         active = self.active()
         return 'b_first' if active == 'B' else 'a_first'
 
-    def _write_mode(self, mode):
+    def _write_mode(self, mode, ratio=None):
+        rt = _load_runtime_module()
+        effective_ratio = rt.normalize_pool_ratio(ratio) if ratio is not None else rt.read_pool_ratio(self.hermes_home, 'antigravity-subscription-directsdk')
         self.mode_file.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.mode_file.with_name(f'{self.mode_file.name}.{os.getpid()}.{threading.get_ident()}.tmp')
-        tmp.write_text(json.dumps({'mode': mode, 'updated_at': now_iso()}, indent=2) + '\n', encoding='utf-8')
+        tmp.write_text(json.dumps({'mode': mode, 'ratio': [effective_ratio[0], effective_ratio[1]], 'updated_at': now_iso()}, indent=2) + '\n', encoding='utf-8')
         _safe_chmod(tmp, 0o600)
         os.replace(tmp, self.mode_file)
+        if ratio is not None:
+            rt.write_pool_ratio(self.hermes_home, 'antigravity-subscription-directsdk', effective_ratio)
 
     def status(self, *, profile='default'):
+        rt = _load_runtime_module()
         active = self.active()
         mode = self.mode()
         strategy = 'round_robin' if mode in ('pool_ab', 'pool_ba') else 'fill_first'
         detectable = self.workers_detectable()
+        pool_ratio = list(rt.read_pool_ratio(self.hermes_home, 'antigravity-subscription-directsdk'))
         accounts = [
             {
                 'key': k,
@@ -299,7 +333,7 @@ class AgyAccounts:
             'active': active,
             'mode': mode,
             'strategy': strategy,
-            'pool_ratio': [70, 30],
+            'pool_ratio': pool_ratio,
             'accounts': accounts,
             'workers_detectable': detectable,
             'workers_running': len(self.workers()) if detectable else 0,
@@ -396,10 +430,15 @@ class AgyAccounts:
         except (BlockingIOError, TimeoutError):
             raise ControlError(409, 'Another Antigravity account switch is running.') from None
 
-    def apply_mode(self, mode, revision, stop_workers=False):
+    def apply_mode(self, mode, revision, stop_workers=False, *, pool_ratio=None):
         if mode not in AGY_MODES:
             raise ControlError(422, 'Unknown Antigravity routing mode.')
         rt = _load_runtime_module()
+        if pool_ratio is not None:
+            try:
+                rt.normalize_pool_ratio(pool_ratio)
+            except ValueError as err:
+                raise ControlError(422, str(err)) from None
         self.root.mkdir(parents=True, exist_ok=True)
         try:
             with rt.portable_file_lock(self.root / '.switch.lock', blocking=False):
@@ -410,13 +449,13 @@ class AgyAccounts:
                     for k in AGY_KEYS:
                         if not self.saved(k):
                             raise ControlError(409, f'Account {k} has no saved login. Sign in to Antigravity slot {k} on this host first.')
-                    self._write_mode(mode)
+                    self._write_mode(mode, ratio=pool_ratio)
                     return {**self.status(), 'stopped_workers': 0, 'live_swapped': False}
                 target = 'A' if mode == 'a_first' else 'B'
                 if not self.saved(target):
                     raise ControlError(409, f'Account {target} has no saved login. Sign in to Antigravity slot {target} on this host first.')
                 if current['active'] == target:
-                    self._write_mode(mode)
+                    self._write_mode(mode, ratio=pool_ratio)
                     return {**self.status(), 'stopped_workers': 0, 'live_swapped': False}
                 if not current['workers_detectable']:
                     raise ControlError(409, 'Live Antigravity worker detection is unavailable on this host (/proc missing); live token swap refused.')
@@ -427,10 +466,10 @@ class AgyAccounts:
                     except Exception as exc:
                         _log_sanitized_error('antigravity_mode_probe', exc)
                         raise ControlError(409, f'Account {target} did not answer a quota check; mode unchanged.') from None
-                    self._write_mode(mode)
+                    self._write_mode(mode, ratio=pool_ratio)
                     return {**self.status(), 'stopped_workers': 0, 'live_swapped': False}
                 stopped = self._swap_live_locked(target, current, stop_workers)
-                self._write_mode(mode)
+                self._write_mode(mode, ratio=pool_ratio)
                 result = self.status()
                 if result['active'] != target:
                     raise ControlError(503, 'Switch did not verify; inspect the backup before retrying.')
@@ -689,9 +728,9 @@ class AccountController:
             self._usage_cache.get('entries', {}).pop('antigravity', None)
         return result
 
-    def antigravity_mode(self, mode, revision, stop_workers=False):
+    def antigravity_mode(self, mode, revision, stop_workers=False, *, pool_ratio=None):
         self._check_scope()
-        result = self.agy.apply_mode(mode, revision, stop_workers)
+        result = self.agy.apply_mode(mode, revision, stop_workers, pool_ratio=pool_ratio)
         result['profile'] = self._profile_name()
         if self._usage_cache and result.get('live_swapped'):
             self._usage_cache.get('entries', {}).pop('antigravity', None)
@@ -1064,7 +1103,7 @@ class AccountController:
         pid = str(match['row'].get('id') or '')
         return strat, pkey, pid, _mode_name_for(strat, pkey)
 
-    def apply_mode(self, mode=None, revision='', *, strategy=None, primary=None):
+    def apply_mode(self, mode=None, revision='', *, strategy=None, primary=None, pool_ratio=None):
         # Fast validation for obviously invalid legacy modes before touching locks.
         if strategy is None and mode not in ('a_first', 'b_first', 'pool_ab', 'pool_ba'):
             if not (isinstance(mode, str) and ((mode.endswith('_first') and len(mode) == 7 and mode[0].isalpha()) or (mode.startswith('pool_') and len(mode) == 6 and mode[5].isalpha()))):
@@ -1072,6 +1111,11 @@ class AccountController:
         self._check_scope()
         _auth_store_lock, _save_auth_store = self._auth_lock_and_save()
         rt = _load_runtime_module()
+        if pool_ratio is not None:
+            try:
+                rt.normalize_pool_ratio(pool_ratio)
+            except ValueError as err:
+                raise ControlError(422, str(err)) from None
         marker = self.home / 'accounts-limits.pending.json'
         with _auth_store_lock(target_path=self.home / 'auth.json'):
             current = self.status()
@@ -1125,7 +1169,7 @@ class AccountController:
             try:
                 _save_auth_store(auth, target_path=self.home / 'auth.json')
                 self._patch_strategy(resolved_strategy)
-                rt.write_codex_mode(self.home, resolved_mode, primary_id=primary_id)
+                rt.write_codex_mode(self.home, resolved_mode, primary_id=primary_id, ratio=pool_ratio)
                 verified_config, _, verified_rows = self._read()
                 verified_canonical = rt.dedupe_codex_rows(verified_rows)['canonical']
                 if (
@@ -1252,6 +1296,8 @@ class AccountController:
             cli_slots[k] = {'saved': saved}
         profile_name = self._profile_name()
         runtime_hooks = rt.read_runtime_hooks_status(expected_version=rt.PLUGIN_VERSION)
+        pool_config = rt.read_pool_config(self.home)
+        codex_ratio = pool_config['ratios'].get('openai-codex', list(rt.DEFAULT_WEIGHTED_RATIO))
         return {
             'api_version': 4,
             'plugin_version': rt.PLUGIN_VERSION,
@@ -1262,7 +1308,8 @@ class AccountController:
             'primary_id': primary_id,
             'can_switch_mode': can_switch_mode,
             'has_pending_recovery': has_pending,
-            'pool_ratio': list(rt.WEIGHTED_RATIO),
+            'pool_ratio': codex_ratio,
+            'pool_config': pool_config,
             'runtime_hooks': runtime_hooks,
             'fetched_at': now_iso(),
             'revision': revision,
@@ -1287,12 +1334,15 @@ class AccountController:
             config=config,
         )
         store = rt.read_session_bindings(self.home)
+        pool_config = rt.read_pool_config(self.home)
+        codex_ratio = pool_config['ratios'].get('openai-codex', list(rt.DEFAULT_WEIGHTED_RATIO))
         return {
             'api_version': 4,
             'plugin_version': rt.PLUGIN_VERSION,
             'profile': self._profile_name(),
             'fetched_at': now_iso(),
-            'pool_ratio': list(rt.WEIGHTED_RATIO),
+            'pool_ratio': codex_ratio,
+            'pool_config': pool_config,
             'runtime_hooks': rt.read_runtime_hooks_status(expected_version=rt.PLUGIN_VERSION),
             'providers': providers,
             'bindings': store['bindings'],
@@ -1369,6 +1419,113 @@ class AccountController:
             **saved,
         }
 
+    def set_pool_ratio(self, *, provider='openai-codex', primary_pct=None, secondary_pct=None, ratio=None):
+        self._check_scope()
+        rt = _load_runtime_module()
+        alias_map = {
+            'codex': 'openai-codex',
+            'openai-codex': 'openai-codex',
+            'antigravity': 'antigravity-subscription-directsdk',
+            'antigravity-subscription-directsdk': 'antigravity-subscription-directsdk',
+            'all': 'all',
+        }
+        prov_key = alias_map.get(str(provider or 'openai-codex').strip().lower())
+        if not prov_key:
+            raise ControlError(422, f'Unsupported pool provider: {provider!r}')
+        raw_val = ratio
+        if raw_val is None:
+            if primary_pct is None:
+                raise ControlError(422, 'Specify primary_pct (5-95) or ratio (e.g. [60, 40] or "60/40").')
+            raw_val = (primary_pct, 100 - primary_pct) if secondary_pct is None else (primary_pct, secondary_pct)
+        try:
+            norm = rt.normalize_pool_ratio(raw_val)
+        except ValueError as err:
+            raise ControlError(422, str(err)) from None
+        targets = ['openai-codex', 'antigravity-subscription-directsdk'] if prov_key == 'all' else [prov_key]
+        for target in targets:
+            rt.write_pool_ratio(self.home, target, norm)
+        pool_config = rt.read_pool_config(self.home)
+        return {
+            'api_version': 4,
+            'plugin_version': rt.PLUGIN_VERSION,
+            'profile': self._profile_name(),
+            'provider': prov_key,
+            'pool_ratio': [norm[0], norm[1]],
+            'pool_config': pool_config,
+            'fetched_at': now_iso(),
+        }
+
+    def analytics_summary(self, *, window='30d', tz=None, source=None, refresh=False):
+        self._check_scope()
+        ua = _load_analytics_module()
+        rt = _load_runtime_module()
+        try:
+            summary = ua.build_usage_summary(
+                self.home,
+                user_home=self.agy.live_home,
+                window=window,
+                tz=tz,
+                source_filter=source,
+                refresh=bool(refresh),
+            )
+        except ValueError as err:
+            raise ControlError(422, str(err)) from None
+        return {
+            'api_version': 4,
+            'plugin_version': rt.PLUGIN_VERSION,
+            'profile': self._profile_name(),
+            **summary,
+        }
+
+    def analytics_config(self):
+        self._check_scope()
+        ua = _load_analytics_module()
+        rt = _load_runtime_module()
+        return {
+            'api_version': 4,
+            'plugin_version': rt.PLUGIN_VERSION,
+            'profile': self._profile_name(),
+            'fetched_at': now_iso(),
+            'config': ua.read_analytics_config(self.home),
+            'sources': ua.SOURCE_META,
+            'retention_presets': list(ua.VALID_RETENTION_PRESETS),
+        }
+
+    def update_analytics_config(self, patch_doc: dict[str, Any]):
+        self._check_scope()
+        ua = _load_analytics_module()
+        rt = _load_runtime_module()
+        cfg = ua.write_analytics_config(self.home, patch_doc)
+        return {
+            'api_version': 4,
+            'plugin_version': rt.PLUGIN_VERSION,
+            'profile': self._profile_name(),
+            'fetched_at': now_iso(),
+            'config': cfg,
+        }
+
+    def machine_inventory(self, *, window='30d', tz=None, refresh=False):
+        self._check_scope()
+        catalog = self.accounts_catalog()
+        analytics = self.analytics_summary(window=window, tz=tz, refresh=refresh)
+        return {
+            'api_version': 4,
+            'plugin_version': catalog['plugin_version'],
+            'profile': catalog['profile'],
+            'fetched_at': now_iso(),
+            'pool_config': catalog['pool_config'],
+            'runtime_hooks': catalog['runtime_hooks'],
+            'providers': catalog['providers'],
+            'analytics': {
+                'window': analytics['window'],
+                'time_zone': analytics['time_zone'],
+                'totals': analytics['totals'],
+                'by_source': analytics['by_source'],
+                'top_models': analytics['by_model'][:10],
+                'retention_days': analytics['retention_days'],
+            },
+        }
+
 
 class ModeRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
@@ -1376,6 +1533,7 @@ class ModeRequest(BaseModel):
     strategy: Literal['fill_first', 'round_robin'] | None = None
     primary: str | None = Field(default=None, min_length=1, max_length=120)
     revision: str = Field(min_length=1, max_length=64)
+    pool_ratio: list[int] | str | int | None = None
 
     @model_validator(mode='after')
     def _validate_mode_or_strategy(self):
@@ -1400,6 +1558,24 @@ class AgyModeRequest(BaseModel):
     mode: Literal['a_first', 'b_first', 'pool_ab', 'pool_ba']
     revision: str = Field(min_length=1, max_length=64)
     stop_workers: bool = False
+    pool_ratio: list[int] | str | int | None = None
+
+
+class PoolRatioRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    provider: str = Field(default='openai-codex', min_length=1, max_length=64)
+    primary_pct: int | None = Field(default=None, ge=5, le=95)
+    secondary_pct: int | None = Field(default=None, ge=5, le=95)
+    ratio: list[int] | str | int | None = None
+
+
+class AnalyticsConfigRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    enabled_sources: dict[str, bool] | None = None
+    retention_days: int | str | None = None
+    custom_pricing: dict[str, dict[str, float]] | None = None
+    model_aliases: dict[str, str] | None = None
+    model_filter: dict[str, Any] | None = None
 
 
 class SessionBindingRequest(BaseModel):
@@ -1525,7 +1701,7 @@ def create_router(controller):
     @routes.post('/antigravity/mode')
     def antigravity_mode(request: Request, body: AgyModeRequest):
         check_request(request, write=True)
-        return invoke(controller.antigravity_mode, body.mode, body.revision, body.stop_workers)
+        return invoke(controller.antigravity_mode, body.mode, body.revision, body.stop_workers, pool_ratio=body.pool_ratio)
 
     @routes.post('/mode')
     def mode(request: Request, body: ModeRequest):
@@ -1536,7 +1712,52 @@ def create_router(controller):
             body.revision,
             strategy=body.strategy,
             primary=body.primary,
+            pool_ratio=body.pool_ratio,
         )
+
+    @routes.post('/pool/ratio')
+    def set_pool_ratio(request: Request, body: PoolRatioRequest):
+        check_request(request, write=True)
+        return invoke(
+            controller.set_pool_ratio,
+            provider=body.provider,
+            primary_pct=body.primary_pct,
+            secondary_pct=body.secondary_pct,
+            ratio=body.ratio,
+        )
+
+    @routes.get('/analytics/summary')
+    def analytics_summary(
+        request: Request,
+        window: str = '30d',
+        tz: str | None = None,
+        source: str | None = None,
+        refresh: bool = False,
+    ):
+        check_request(request)
+        return invoke(
+            controller.analytics_summary,
+            window=window,
+            tz=tz,
+            source=source,
+            refresh=refresh,
+        )
+
+    @routes.get('/analytics/config')
+    def get_analytics_config(request: Request):
+        check_request(request)
+        return invoke(controller.analytics_config)
+
+    @routes.post('/analytics/config')
+    def post_analytics_config(request: Request, body: AnalyticsConfigRequest):
+        check_request(request, write=True)
+        patch_doc = {k: v for k, v in body.model_dump().items() if v is not None}
+        return invoke(controller.update_analytics_config, patch_doc)
+
+    @routes.get('/inventory')
+    def inventory(request: Request, window: str = '30d', tz: str | None = None, refresh: bool = False):
+        check_request(request)
+        return invoke(controller.machine_inventory, window=window, tz=tz, refresh=refresh)
 
     @routes.post('/recover')
     def recover(request: Request):

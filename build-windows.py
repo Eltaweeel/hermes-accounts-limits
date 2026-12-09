@@ -4,7 +4,7 @@ import hashlib
 import json
 import zipfile
 
-VERSION = '4.2.0'
+VERSION = '5.0.0'
 ROOT = Path(__file__).resolve().parent
 DIST = ROOT / 'dist'
 
@@ -25,7 +25,10 @@ FULL_SHAREABLE_FILES = [
     'dashboard/plugin_api.py',
     'dashboard/account_controls_runtime.py',
     'dashboard/antigravity_quota.py',
+    'dashboard/usage_analytics.py',
     'desktop/plugin.js',
+    'skills/accounts-limits/SKILL.md',
+    'skills/accounts-limits/scripts/accounts_usage_cli.py',
     'install.sh',
     'Install-Windows.ps1',
     'README.md',
@@ -45,7 +48,7 @@ def build_zip(zip_path: Path, files: list[str], checksum_name: str, *, root: Pat
             checksums[rel] = hashlib.sha256(data).hexdigest()
             info = zipfile.ZipInfo(rel)
             info.compress_type = zipfile.ZIP_DEFLATED
-            if rel.endswith('.sh'):
+            if rel.endswith('.sh') or rel.endswith('accounts_usage_cli.py'):
                 info.external_attr = 0o100755 << 16
             else:
                 info.external_attr = 0o100644 << 16

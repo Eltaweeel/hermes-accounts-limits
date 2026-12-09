@@ -9,23 +9,72 @@ import { jsx, jsxs } from 'react/jsx-runtime';
 
 const PATH = '/accounts-limits';
 const MODES = ['a_first', 'b_first', 'pool_ab', 'pool_ba'];
+export const POOL_RATIO_PRESETS = [[50, 50], [60, 40], [70, 30], [80, 20], [90, 10]];
+export const ANALYTICS_WINDOWS = ['24h', '7d', '30d', '90d'];
 const EFFECT = 'New credential selections only; existing requests are not rebound.';
 const sectionStyle = { border: '1px solid var(--ui-stroke-secondary)', borderRadius: 8, padding: 16 };
 const muted = { color: 'var(--ui-text-secondary)' };
 const buttonStyle = { border: '1px solid var(--ui-stroke-secondary)', borderRadius: 6,
   padding: '6px 12px', color: 'var(--ui-text-secondary)', background: 'var(--ui-bg-secondary)', cursor: 'pointer' };
 
-export function modeLabel(mode) {
+export function normalizePoolRatio(ratio) {
+  if (Array.isArray(ratio) && ratio.length === 2) {
+    const p = Math.round(Number(ratio[0]));
+    const s = Math.round(Number(ratio[1]));
+    if (Number.isFinite(p) && Number.isFinite(s) && p >= 5 && p <= 95 && s >= 5 && s <= 95 && p + s === 100) return [p, s];
+  }
+  if (typeof ratio === 'string') {
+    const m = ratio.trim().match(/^(\d{1,2})\s*[/:-]\s*(\d{1,2})$/);
+    if (m) return normalizePoolRatio([Number(m[1]), Number(m[2])]);
+  }
+  return [70, 30];
+}
+export function formatRatio(ratio) {
+  const [p, s] = normalizePoolRatio(ratio);
+  return `${p}/${s}`;
+}
+export function formatUsd(usd) {
+  const n = Number(usd);
+  if (!Number.isFinite(n) || n < 0) return '$0.00';
+  if (n === 0) return '$0.00';
+  if (n < 0.01) return `$${n.toFixed(4)}`;
+  if (n < 1000) return `$${n.toFixed(2)}`;
+  return `$${n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+export function formatCompactTokens(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return '0';
+  if (n >= 1e9) return `${(n / 1e9).toFixed(2)}B`;
+  if (n >= 1e6) return `${(n / 1e6).toFixed(2)}M`;
+  if (n >= 1e3) return `${(n / 1e3).toFixed(1)}K`;
+  return String(Math.round(n));
+}
+export function formatCacheHitRate(rate) {
+  if (rate === null || rate === undefined || rate === '') return '—';
+  const n = Number(rate);
+  if (!Number.isFinite(n) || n < 0) return '—';
+  return `${n.toFixed(1)}%`;
+}
+function detectLocalTimeZone() {
+  try {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    return typeof tz === 'string' && tz ? tz : 'UTC';
+  } catch {
+    return 'UTC';
+  }
+}
+export function modeLabel(mode, poolRatio = null) {
+  const ratioText = formatRatio(poolRatio);
   const known = {
-    a_first: 'A first', b_first: 'B first', pool_ab: 'Pool A→B (70/30)',
-    pool_ba: 'Pool B→A (70/30)', single: 'Single account', none: 'No accounts linked'
+    a_first: 'A first', b_first: 'B first', pool_ab: `Pool A→B (${ratioText})`,
+    pool_ba: `Pool B→A (${ratioText})`, single: 'Single account', none: 'No accounts linked'
   };
   if (known[mode]) return known[mode];
   if (typeof mode === 'string') {
     const firstMatch = mode.match(/^([a-z])_first$/i);
     if (firstMatch) return `${firstMatch[1].toUpperCase()} first`;
     const poolMatch = mode.match(/^pool_([a-z])$/i);
-    if (poolMatch) return `Pool ${poolMatch[1].toUpperCase()} primary (70/30)`;
+    if (poolMatch) return `Pool ${poolMatch[1].toUpperCase()} primary (${ratioText})`;
   }
   return 'Other / unrecognized configuration';
 }
@@ -374,6 +423,105 @@ function useSessionBindingMutation(ctx, runtime, scope) {
     }
   });
 }
+function usePoolRatioMutation(ctx, runtime, scope) {
+  const client = useQueryClient();
+  const message = text => { if (current(runtime, scope)) runtime.message.set({ key: scopeKey(scope), text }); };
+  return useMutation({
+    mutationKey: ['accounts-limits', scopeKey(scope), 'pool-ratio'], retry: false,
+    mutationFn: async ({ provider, primaryPct }) => {
+      assertCurrent(runtime, scope);
+      const p = Math.round(Number(primaryPct));
+      if (!Number.isFinite(p) || p < 5 || p > 95) throw new Error('Primary percentage must be between 5 and 95.');
+      if (runtime.pending.get()) throw new Error('A change is already pending');
+      runtime.pending.set(true);
+      try {
+        await verifyCurrent(runtime, scope);
+        assertCurrent(runtime, scope);
+        return await ctx.rest('/pool/ratio', {
+          method: 'POST',
+          body: { provider, primary_pct: p, secondary_pct: 100 - p },
+          timeoutMs: 15000
+        });
+      } finally { runtime.pending.set(false); }
+    },
+    onSuccess: async result => {
+      if (!current(runtime, scope)) return;
+      const ratioStr = formatRatio(result?.pool_ratio);
+      message(`Weighted pool ratio updated to ${ratioStr} (primary/secondary). ${EFFECT}`);
+      await Promise.all([
+        client.invalidateQueries({ queryKey: queryKey(scope, 'status'), exact: true }),
+        client.invalidateQueries({ queryKey: queryKey(scope, 'agy'), exact: true }),
+        client.invalidateQueries({ queryKey: queryKey(scope, 'accounts'), exact: true })
+      ]);
+    },
+    onError: async error => {
+      if (!current(runtime, scope)) return;
+      message(error?.message || 'Could not update weighted pool ratio.');
+    }
+  });
+}
+function useAnalyticsSummaryQuery(ctx, runtime, scope, { window = '30d', source = '', enabled = false } = {}) {
+  const missingScope = useValue(runtime.backendMissing ?? runtime.emptyAtom);
+  const backendMissing = Boolean(missingScope && missingScope === scopeKey(scope));
+  const tz = detectLocalTimeZone();
+  const queryEnabled = allowed(scope) && Boolean(enabled) && !backendMissing;
+  return useQuery({
+    queryKey: ['accounts-limits', scope.connectionId, scope.profile, scope.epoch, 'analytics-summary', window, source || 'all', tz],
+    enabled: queryEnabled,
+    staleTime: 60000,
+    refetchOnWindowFocus: false,
+    retry: false,
+    queryFn: async () => {
+      await verifyCurrent(runtime, scope);
+      assertCurrent(runtime, scope);
+      const parts = [`window=${encodeURIComponent(window)}`, `tz=${encodeURIComponent(tz)}`];
+      if (source) parts.push(`source=${encodeURIComponent(source)}`);
+      const data = await ctx.rest(`/analytics/summary?${parts.join('&')}`, { method: 'GET', timeoutMs: 90000 });
+      assertCurrent(runtime, scope);
+      if (!data || !data.totals || !Array.isArray(data.buckets)) throw new Error('Invalid analytics response.');
+      return data;
+    }
+  });
+}
+function useAnalyticsConfigQuery(ctx, runtime, scope, { enabled = false } = {}) {
+  const missingScope = useValue(runtime.backendMissing ?? runtime.emptyAtom);
+  const backendMissing = Boolean(missingScope && missingScope === scopeKey(scope));
+  return useQuery({
+    queryKey: ['accounts-limits', scope.connectionId, scope.profile, scope.epoch, 'analytics-config'],
+    enabled: allowed(scope) && Boolean(enabled) && !backendMissing,
+    staleTime: 60000,
+    refetchOnWindowFocus: false,
+    retry: false,
+    queryFn: async () => {
+      await verifyCurrent(runtime, scope);
+      assertCurrent(runtime, scope);
+      return await ctx.rest('/analytics/config', { method: 'GET', timeoutMs: 30000 });
+    }
+  });
+}
+function useAnalyticsConfigMutation(ctx, runtime, scope) {
+  const client = useQueryClient();
+  const message = text => { if (current(runtime, scope)) runtime.message.set({ key: scopeKey(scope), text }); };
+  return useMutation({
+    mutationKey: ['accounts-limits', scopeKey(scope), 'analytics-config-save'], retry: false,
+    mutationFn: async patchDoc => {
+      assertCurrent(runtime, scope);
+      await verifyCurrent(runtime, scope);
+      assertCurrent(runtime, scope);
+      return await ctx.rest('/analytics/config', { method: 'POST', body: patchDoc, timeoutMs: 30000 });
+    },
+    onSuccess: async () => {
+      if (!current(runtime, scope)) return;
+      message('Analytics settings saved.');
+      await client.invalidateQueries({ queryKey: ['accounts-limits', scope.connectionId, scope.profile, scope.epoch, 'analytics-config'] });
+      await client.invalidateQueries({ queryKey: ['accounts-limits', scope.connectionId, scope.profile, scope.epoch, 'analytics-summary'] });
+    },
+    onError: async () => {
+      if (!current(runtime, scope)) return;
+      message('Could not save analytics settings. Check inputs and retry.');
+    }
+  });
+}
 const CSS = `
 .al-page{padding:28px 32px 40px;max-width:1180px;margin:0 auto;color:var(--ui-text-primary);font-size:13px;line-height:1.45;box-sizing:border-box}
 .al-page *{box-sizing:border-box}
@@ -429,6 +577,39 @@ const CSS = `
 .al-banner.al-bad{border-color:color-mix(in srgb,var(--ui-red) 50%,transparent);background:color-mix(in srgb,var(--ui-red) 8%,transparent)}
 .al-details{font-size:11.5px;color:var(--ui-text-secondary);display:grid;gap:2px;word-break:break-all}
 .al-check{display:flex;gap:8px;align-items:center;margin-top:8px}
+.al-tabs{display:inline-flex;border:1px solid var(--ui-stroke-secondary);border-radius:10px;padding:3px;gap:3px;margin-bottom:16px;background:var(--ui-bg-secondary,transparent)}
+.al-tab{font:inherit;font-size:12.5px;font-weight:550;padding:6px 14px;border-radius:7px;border:1px solid transparent;background:transparent;color:var(--ui-text-secondary);cursor:pointer;transition:background .12s,color .12s,border-color .12s}
+.al-tab:hover{color:var(--ui-text-primary)}
+.al-tab.al-active{background:var(--ui-bg-elevated,var(--ui-bg-primary));color:var(--ui-text-primary);border-color:var(--ui-stroke-secondary);font-weight:600}
+.al-ratio-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:10px;padding-top:10px;border-top:1px dashed var(--ui-stroke-secondary);width:100%}
+.al-ratio-custom{display:inline-flex;align-items:center;gap:6px}
+.al-input{font:inherit;font-size:12px;padding:5px 8px;border-radius:7px;border:1px solid var(--ui-stroke-secondary);background:var(--ui-bg-primary,transparent);color:var(--ui-text-primary);min-width:0}
+.al-input-sm{width:62px;text-align:center;font-variant-numeric:tabular-nums}
+.al-select{font:inherit;font-size:12px;padding:5px 8px;border-radius:7px;border:1px solid var(--ui-stroke-secondary);background:var(--ui-bg-primary,transparent);color:var(--ui-text-primary)}
+.al-toolbar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:14px}
+.al-kpi-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;margin-bottom:16px}
+.al-kpi{border:1px solid var(--ui-stroke-secondary);border-radius:12px;padding:12px 14px;background:var(--ui-bg-elevated,transparent)}
+.al-kpi-k{font-size:11px;text-transform:uppercase;letter-spacing:.05em;color:var(--ui-text-secondary);margin-bottom:4px}
+.al-kpi-v{font-size:20px;font-weight:700;font-variant-numeric:tabular-nums;line-height:1.2}
+.al-kpi-sub{font-size:11.5px;color:var(--ui-text-secondary);margin-top:4px;font-variant-numeric:tabular-nums}
+.al-chart-card{border:1px solid var(--ui-stroke-secondary);border-radius:14px;padding:16px;background:var(--ui-bg-elevated,transparent);margin-bottom:16px}
+.al-chart{display:flex;align-items:flex-end;gap:3px;height:150px;padding:8px 0 4px;border-bottom:1px solid var(--ui-stroke-secondary)}
+.al-chart-col{flex:1;min-width:2px;height:100%;display:flex;align-items:flex-end}
+.al-chart-bar{width:100%;min-height:2px;border-radius:3px 3px 0 0;background:var(--ui-accent);opacity:.85;transition:opacity .12s,height .25s ease}
+.al-chart-col:hover .al-chart-bar{opacity:1}
+.al-chart-axis{display:flex;justify-content:space-between;margin-top:6px;font-size:11px;color:var(--ui-text-secondary);font-variant-numeric:tabular-nums}
+.al-source-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:10px;margin-bottom:16px}
+.al-source-card{border:1px solid var(--ui-stroke-secondary);border-radius:10px;padding:10px 12px;background:var(--ui-bg-elevated,transparent);cursor:pointer;text-align:left;font:inherit;color:inherit;transition:border-color .12s}
+.al-source-card.al-active{border-color:var(--ui-accent);background:color-mix(in srgb,var(--ui-accent) 8%,transparent)}
+.al-table-wrap{overflow-x:auto;border:1px solid var(--ui-stroke-secondary);border-radius:12px;background:var(--ui-bg-elevated,transparent)}
+.al-table{width:100%;border-collapse:collapse;font-size:12px;font-variant-numeric:tabular-nums}
+.al-table th{text-align:left;padding:9px 12px;font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:var(--ui-text-secondary);border-bottom:1px solid var(--ui-stroke-secondary);white-space:nowrap}
+.al-table td{padding:8px 12px;border-bottom:1px solid color-mix(in srgb,var(--ui-stroke-secondary) 55%,transparent);white-space:nowrap}
+.al-table tr:last-child td{border-bottom:none}
+.al-num{text-align:right}
+.al-settings-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px;margin-top:12px}
+.al-settings-box{border:1px solid var(--ui-stroke-secondary);border-radius:12px;padding:14px;background:var(--ui-bg-elevated,transparent);display:flex;flex-direction:column;gap:10px}
+.al-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 .al-footer{margin-top:32px;font-size:11.5px;color:var(--ui-text-secondary)}
 `;
 function durationLabel(ms) {
@@ -543,9 +724,58 @@ function roleBadge(role) {
   return null;
 }
 function spentKeys(usageRows) { return new Set(usageRows.filter(exhausted).map(r => r.key)); }
-function CodexSection({ data, reason, busy, mutation, recoverMutation, runtime, scope, usageRows, controls }) {
+function PoolRatioControl({ provider, ratio, disabled, ratioMutation }) {
+  const [primary, secondary] = normalizePoolRatio(ratio);
+  const [draft, setDraft] = useState(String(primary));
+  const [lastSynced, setLastSynced] = useState(primary);
+  if (primary !== lastSynced) {
+    setLastSynced(primary);
+    setDraft(String(primary));
+  }
+  const parsed = Math.round(Number(draft));
+  const customValid = Number.isFinite(parsed) && parsed >= 5 && parsed <= 95;
+  const isDirty = customValid && parsed !== primary;
+  const busy = Boolean(disabled || ratioMutation?.isPending);
+  const apply = pct => {
+    if (busy || !ratioMutation) return;
+    return ratioMutation.mutate({ provider, primaryPct: pct });
+  };
+  return jsxs('div', { className: 'al-ratio-bar', 'data-pool-ratio-provider': provider, children: [
+    jsx('span', { className: 'al-faint', style: { fontWeight: 600 }, children: 'Split ratio (primary/secondary):' }),
+    jsx('div', { className: 'al-seg', children: POOL_RATIO_PRESETS.map(([p, s]) => {
+      const label = `${p}/${s}`;
+      const active = p === primary && s === secondary;
+      return jsx('button', {
+        type: 'button', className: `al-btn ${active ? 'al-selected' : ''}`,
+        'data-pool-ratio-preset': label, 'data-provider': provider,
+        disabled: busy, 'aria-pressed': active,
+        onClick: () => apply(p), children: label
+      }, label);
+    }) }),
+    jsxs('div', { className: 'al-ratio-custom', children: [
+      jsx('label', { className: 'al-faint', children: 'Custom:' }),
+      jsx('input', {
+        type: 'number', min: 5, max: 95, step: 1, className: 'al-input al-input-sm',
+        'aria-label': `${shortProviderTag(provider)} primary split percentage`,
+        'data-pool-ratio-input': provider,
+        value: draft, disabled: busy,
+        onChange: event => setDraft(event?.target?.value ?? '')
+      }),
+      jsx('span', { className: 'al-faint', children: customValid ? `/ ${100 - parsed}%` : '(5–95%)' }),
+      jsx('button', {
+        type: 'button', className: 'al-btn al-primary', 'data-pool-ratio-apply': provider,
+        disabled: busy || !isDirty,
+        onClick: () => { if (customValid) apply(parsed); },
+        children: 'Apply'
+      })
+    ] })
+  ] });
+}
+function CodexSection({ data, reason, busy, mutation, recoverMutation, ratioMutation, runtime, scope, usageRows, controls }) {
   const roles = codexRoles(data, Date.now(), spentKeys(usageRows));
   const mode = data?.mode;
+  const poolRatio = normalizePoolRatio(data?.pool_ratio);
+  const ratioText = formatRatio(poolRatio);
   const statusRows = data?.accounts ?? [];
   const codexKeys = data ? statusRows.map(a => a.key).filter(Boolean).sort() : [];
   const canSwitch = data ? Boolean(data.can_switch_mode ?? (codexKeys.length >= 2)) : false;
@@ -556,17 +786,17 @@ function CodexSection({ data, reason, busy, mutation, recoverMutation, runtime, 
   };
   const disabled = Boolean(reason || busy || !canSwitch);
   const poolSpecs = isTwoAB
-    ? [{ mode: 'pool_ab', label: modeLabel('pool_ab'), payload: { mode: 'pool_ab' } },
-       { mode: 'pool_ba', label: modeLabel('pool_ba'), payload: { mode: 'pool_ba' } }]
+    ? [{ mode: 'pool_ab', label: modeLabel('pool_ab', poolRatio), payload: { mode: 'pool_ab' } },
+       { mode: 'pool_ba', label: modeLabel('pool_ba', poolRatio), payload: { mode: 'pool_ba' } }]
     : codexKeys.map(k => {
       const m = k === 'A' ? 'pool_ab' : k === 'B' ? 'pool_ba' : `pool_${k.toLowerCase()}`;
-      return { mode: m, label: modeLabel(m), payload: { strategy: 'round_robin', primary: k } };
+      return { mode: m, label: modeLabel(m, poolRatio), payload: { strategy: 'round_robin', primary: k } };
     });
   return jsxs('section', { className: 'al-section', 'aria-label': 'Credential selection mode', children: [
     jsxs('div', { className: 'al-section-head', children: [
       jsxs('div', { children: [
         jsx('h2', { className: 'al-h2', children: 'OpenAI Codex' }),
-        jsx('div', { className: 'al-faint', children: data ? `Mode: ${modeLabel(mode)} · Strategy: ${data.strategy}` : 'Metadata unavailable' })
+        jsx('div', { className: 'al-faint', children: data ? `Mode: ${modeLabel(mode, poolRatio)} · Strategy: ${data.strategy}` : 'Metadata unavailable' })
       ] })
     ] }),
     data?.has_pending_recovery && recoverMutation ? jsxs('div', { role: 'alert', className: 'al-banner al-warn', style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }, children: [
@@ -602,23 +832,26 @@ function CodexSection({ data, reason, busy, mutation, recoverMutation, runtime, 
         }) }),
     canSwitch ? jsxs('div', { className: 'al-panel', children: [
       jsxs('div', { children: [
-        jsx('div', { style: { fontWeight: 600 }, children: 'Weighted pool (70/30 + clock-priming)' }),
-        jsx('div', { className: 'al-faint', children: 'Starts 5-hour reset windows together, splits requests 70/30 (primary/secondary), and auto-fails over 100% if an account hits its limit. Pick "Use account" above to drain one account first.' })
+        jsx('div', { style: { fontWeight: 600 }, children: `Weighted pool (${ratioText} + clock-priming)` }),
+        jsx('div', { className: 'al-faint', children: `Starts 5-hour reset windows together, splits requests ${ratioText} (primary/secondary), and auto-fails over 100% if an account hits its limit. Pick "Use account" above to drain one account first.` })
       ] }),
       jsx('div', { className: 'al-seg', children: poolSpecs.map(spec => jsx('button', {
         type: 'button', className: `al-btn ${mode === spec.mode ? 'al-selected' : ''}`, 'data-mode': spec.mode, disabled,
-        'aria-pressed': mode === spec.mode, onClick: () => click(spec.payload), children: spec.label }, spec.mode)) })
-    ] }) : (data && codexKeys.length === 1 ? jsx('div', { className: 'al-faint', style: { marginTop: 10 }, children: 'Single Codex account linked. Link a second account in Hermes to enable priority switching and 70/30 weighted pooling.' }) : null),
+        'aria-pressed': mode === spec.mode, onClick: () => click(spec.payload), children: spec.label }, spec.mode)) }),
+      jsx(PoolRatioControl, { provider: 'openai-codex', ratio: poolRatio, disabled, ratioMutation })
+    ] }) : (data && codexKeys.length === 1 ? jsx('div', { className: 'al-faint', style: { marginTop: 10 }, children: 'Single Codex account linked. Link a second account in Hermes to enable priority switching and weighted pooling.' }) : null),
     (data?.ignored_duplicates?.length ? jsx('div', { className: 'al-faint', style: { marginTop: 6 }, children: `Deduplicated ${data.ignored_duplicates.length} duplicate-principal Codex row(s) in code (auth.json left untouched).` }) : null),
     jsx('div', { className: 'al-faint', style: { marginTop: 8 }, children: `Metadata fetched: ${agoLabel(data?.fetched_at)} · ${EFFECT}` })
   ] });
 }
-function AgySection({ ctx, runtime, scope, safe, pending, usageRows, controls }) {
+function AgySection({ ctx, runtime, scope, safe, pending, usageRows, controls, ratioMutation }) {
   const query = useScopedQuery(ctx, runtime, scope, 'agy');
   const mutation = useAgyMutation(ctx, runtime, scope);
   const modeMutation = useAgyModeMutation(ctx, runtime, scope);
   const stop = useValue(runtime.agyStopWorkers);
   const data = safe && query.data?.profile === scope.targetProfile ? query.data : null;
+  const poolRatio = normalizePoolRatio(data?.pool_ratio);
+  const ratioText = formatRatio(poolRatio);
   const workers = data?.workers_running ?? 0;
   const workersDetectable = data?.workers_detectable !== false;
   const busy = Boolean(pending || mutation.isPending || modeMutation.isPending);
@@ -633,7 +866,7 @@ function AgySection({ ctx, runtime, scope, safe, pending, usageRows, controls })
     jsxs('div', { className: 'al-section-head', children: [
       jsxs('div', { children: [
         jsx('h2', { className: 'al-h2', children: 'Antigravity' }),
-        jsx('div', { className: 'al-faint', children: data ? `Mode: ${modeLabel(mode)} · Live account: ${data.active ? `Antigravity ${data.active}${data.active === 'A' ? ' (main)' : ' (secondary)'}` : 'not recorded'}` : 'Live account: Unknown' })
+        jsx('div', { className: 'al-faint', children: data ? `Mode: ${modeLabel(mode, poolRatio)} · Live account: ${data.active ? `Antigravity ${data.active}${data.active === 'A' ? ' (main)' : ' (secondary)'}` : 'not recorded'}` : 'Live account: Unknown' })
       ] }),
       jsx('div', { className: 'al-faint', children: 'Google subscription quota, not AI Studio/API billing. Pool mode rotates new Hermes chats.' })
     ] }),
@@ -665,8 +898,8 @@ function AgySection({ ctx, runtime, scope, safe, pending, usageRows, controls })
     }) }),
     jsxs('div', { className: 'al-panel', children: [
       jsxs('div', { children: [
-        jsx('div', { style: { fontWeight: 600 }, children: 'Weighted pool (70/30 + clock-priming)' }),
-        jsx('div', { className: 'al-faint', children: 'Starts both 5-hour windows together, routes 70/30 between primary and secondary for new chats, and auto-fails over 100% on quota limit.' })
+        jsx('div', { style: { fontWeight: 600 }, children: `Weighted pool (${ratioText} + clock-priming)` }),
+        jsx('div', { className: 'al-faint', children: `Starts both 5-hour windows together, routes ${ratioText} between primary and secondary for new chats, and auto-fails over 100% on quota limit.` })
       ] }),
       jsx('div', { className: 'al-seg', children: ['pool_ab', 'pool_ba'].map(target => {
         const poolDisabled = Boolean(reason || busy || !bothSaved);
@@ -675,8 +908,9 @@ function AgySection({ ctx, runtime, scope, safe, pending, usageRows, controls })
           'aria-pressed': mode === target, onClick: () => {
             if (poolDisabled || !current(runtime, scope) || runtime.pending.get()) return;
             return modeMutation.mutate({ mode: target, revision: data.revision, stopWorkers: false });
-          }, children: modeLabel(target) }, target);
-      }) })
+          }, children: modeLabel(target, poolRatio) }, target);
+      }) }),
+      jsx(PoolRatioControl, { provider: 'antigravity-subscription-directsdk', ratio: poolRatio, disabled: Boolean(reason || busy || !bothSaved), ratioMutation })
     ] }),
     jsx('div', { className: 'al-faint', style: { marginTop: 8 }, children: `Checked: ${agoLabel(data?.fetched_at)}${query.isFetching ? ' · refreshing' : ''} · ${AGY_EFFECT}` })
   ] });
@@ -735,8 +969,9 @@ function ComposerAccountControl({ ctx, runtime }) {
   const rtInfo = currentProvider ? (runtimeProviders[currentProvider] ?? null) : null;
   const currentVal = currentProvider && pinnedAcct ? `${currentProvider}::${pinnedAcct}` : '';
   const hasSession = Boolean(storedSessionId || sessionId);
+  const activeRatio = formatRatio(activeProvider?.pool_ratio ?? catalog?.pool_ratio);
   const autoText = activeProvider
-    ? `Acct: Auto (${activeProvider.mode === 'pool_ba' ? '70/30 B→A' : activeProvider.mode === 'pool_ab' ? '70/30 A→B' : shortProviderTag(activeProvider.provider)})`
+    ? `Acct: Auto (${activeProvider.mode === 'pool_ba' ? `${activeRatio} B→A` : activeProvider.mode === 'pool_ab' ? `${activeRatio} A→B` : shortProviderTag(activeProvider.provider)})`
     : 'Acct: Auto (pool)';
   const selectValue = rawValue => {
     const raw = String(rawValue ?? '');
@@ -874,7 +1109,288 @@ function SessionAccountBadge({ ctx, runtime, sessionId }) {
     children: `${label}${extraCount}`
   });
 }
+function AnalyticsSettingsPanel({ configData, saveMutation }) {
+  const cfg = configData?.config ?? {};
+  const sourcesMeta = configData?.sources ?? {};
+  const retentionPresets = Array.isArray(configData?.retention_presets) ? configData.retention_presets : [30, 60, 90, 92, 180, 365, 'unlimited'];
+  const [retention, setRetention] = useState(String(cfg.retention_days ?? 92));
+  const [filterMode, setFilterMode] = useState(String(cfg.model_filter?.mode ?? 'all'));
+  const [filterModels, setFilterModels] = useState(Array.isArray(cfg.model_filter?.models) ? cfg.model_filter.models.join(', ') : '');
+  const [aliasFrom, setAliasFrom] = useState('');
+  const [aliasTo, setAliasTo] = useState('');
+  const [priceModel, setPriceModel] = useState('');
+  const [priceIn, setPriceIn] = useState('1.25');
+  const [priceCacheRead, setPriceCacheRead] = useState('0.125');
+  const [priceCacheWrite, setPriceCacheWrite] = useState('1.25');
+  const [priceOut, setPriceOut] = useState('10.00');
+  const enabledSources = cfg.enabled_sources ?? {};
+  const aliases = cfg.model_aliases ?? {};
+  const customPricing = cfg.custom_pricing ?? {};
+  const saving = Boolean(saveMutation?.isPending);
+  const toggleSource = id => {
+    saveMutation.mutate({ enabled_sources: { ...enabledSources, [id]: !enabledSources[id] } });
+  };
+  const saveRetentionAndFilter = () => {
+    const models = filterModels.split(',').map(s => s.trim()).filter(Boolean);
+    const retVal = retention === 'unlimited' ? 'unlimited' : Number(retention);
+    saveMutation.mutate({
+      retention_days: retVal,
+      model_filter: { mode: filterMode, models }
+    });
+  };
+  const addAlias = () => {
+    const f = aliasFrom.trim();
+    const t = aliasTo.trim();
+    if (!f || !t) return;
+    saveMutation.mutate({ model_aliases: { ...aliases, [f]: t } });
+    setAliasFrom('');
+    setAliasTo('');
+  };
+  const removeAlias = key => {
+    const next = { ...aliases };
+    delete next[key];
+    saveMutation.mutate({ model_aliases: next });
+  };
+  const addPricing = () => {
+    const m = priceModel.trim();
+    if (!m) return;
+    const row = {
+      input_per_m: Number(priceIn) || 0,
+      cached_input_per_m: Number(priceCacheRead) || 0,
+      cache_write_per_m: Number(priceCacheWrite) || 0,
+      output_per_m: Number(priceOut) || 0
+    };
+    saveMutation.mutate({ custom_pricing: { ...customPricing, [m]: row } });
+    setPriceModel('');
+  };
+  const removePricing = key => {
+    const next = { ...customPricing };
+    delete next[key];
+    saveMutation.mutate({ custom_pricing: next });
+  };
+  return jsxs('div', { className: 'al-settings-grid', 'data-analytics-settings': 'true', children: [
+    jsxs('div', { className: 'al-settings-box', children: [
+      jsx('div', { style: { fontWeight: 600 }, children: 'Sources & Retention Cache' }),
+      jsx('div', { className: 'al-faint', children: 'Enable or disable local usage log scanners and choose how many days of history to keep in the local cache.' }),
+      jsx('div', { className: 'al-row', children: Object.entries(sourcesMeta).map(([id, meta]) => jsxs('label', {
+        className: 'al-check', style: { marginTop: 0, marginRight: 10 }, children: [
+          jsx('input', { type: 'checkbox', checked: enabledSources[id] !== false, disabled: saving, onChange: () => toggleSource(id) }),
+          jsx('span', { children: meta?.label || id })
+        ]
+      }, id)) }),
+      jsxs('div', { className: 'al-row', children: [
+        jsx('label', { className: 'al-faint', children: 'Retention:' }),
+        jsx('select', { className: 'al-select', 'data-retention-select': 'true', value: retention, disabled: saving,
+          onChange: e => setRetention(e?.target?.value ?? '92'),
+          children: retentionPresets.map(p => jsx('option', { value: String(p), children: p === 'unlimited' ? 'Unlimited' : `${p} days` }, String(p)))
+        })
+      ] }),
+      jsxs('div', { className: 'al-row', children: [
+        jsx('label', { className: 'al-faint', children: 'Model filter:' }),
+        jsx('select', { className: 'al-select', value: filterMode, disabled: saving, onChange: e => setFilterMode(e?.target?.value ?? 'all'), children: [
+          jsx('option', { value: 'all', children: 'All models' }, 'all'),
+          jsx('option', { value: 'include', children: 'Include only' }, 'include'),
+          jsx('option', { value: 'exclude', children: 'Exclude' }, 'exclude')
+        ] }),
+        filterMode !== 'all' ? jsx('input', { className: 'al-input', style: { flex: 1 }, placeholder: 'gpt-5.4, claude-opus-5', value: filterModels, disabled: saving, onChange: e => setFilterModels(e?.target?.value ?? '') }) : null
+      ] }),
+      jsx('div', { children: jsx('button', { type: 'button', className: 'al-btn al-primary', 'data-save-analytics-basic': 'true', disabled: saving, onClick: saveRetentionAndFilter, children: saving ? 'Saving…' : 'Save retention & filter' }) })
+    ] }),
+    jsxs('div', { className: 'al-settings-box', children: [
+      jsx('div', { style: { fontWeight: 600 }, children: 'Model Aliases (Map To)' }),
+      jsx('div', { className: 'al-faint', children: 'Map custom, gateway, or internal model IDs to a canonical priced model.' }),
+      jsxs('div', { className: 'al-row', children: [
+        jsx('input', { className: 'al-input', style: { flex: 1 }, placeholder: 'Observed model ID', value: aliasFrom, disabled: saving, onChange: e => setAliasFrom(e?.target?.value ?? '') }),
+        jsx('span', { className: 'al-faint', children: '→' }),
+        jsx('input', { className: 'al-input', style: { flex: 1 }, placeholder: 'Map to model', value: aliasTo, disabled: saving, onChange: e => setAliasTo(e?.target?.value ?? '') }),
+        jsx('button', { type: 'button', className: 'al-btn al-primary', disabled: saving || !aliasFrom.trim() || !aliasTo.trim(), onClick: addAlias, children: 'Add' })
+      ] }),
+      Object.keys(aliases).length ? jsx('div', { className: 'al-details', children: Object.entries(aliases).map(([k, v]) => jsxs('div', { className: 'al-row', children: [
+        jsx('span', { children: `${k} → ${v}` }),
+        jsx('button', { type: 'button', className: 'al-btn al-ghost', disabled: saving, onClick: () => removeAlias(k), children: 'Remove' })
+      ] }, k)) }) : jsx('div', { className: 'al-faint', children: 'No custom aliases configured.' })
+    ] }),
+    jsxs('div', { className: 'al-settings-box', children: [
+      jsx('div', { style: { fontWeight: 600 }, children: 'Custom Model Pricing ($ / 1M tokens)' }),
+      jsx('div', { className: 'al-faint', children: 'Override API-equivalent pricing for any model (input / cached read / cache write / output).' }),
+      jsxs('div', { className: 'al-row', children: [
+        jsx('input', { className: 'al-input', style: { flex: 1 }, placeholder: 'Model ID', value: priceModel, disabled: saving, onChange: e => setPriceModel(e?.target?.value ?? '') })
+      ] }),
+      jsxs('div', { className: 'al-row', children: [
+        jsx('input', { className: 'al-input al-input-sm', title: 'Input $/1M', placeholder: 'In', value: priceIn, disabled: saving, onChange: e => setPriceIn(e?.target?.value ?? '') }),
+        jsx('input', { className: 'al-input al-input-sm', title: 'Cache read $/1M', placeholder: 'Read', value: priceCacheRead, disabled: saving, onChange: e => setPriceCacheRead(e?.target?.value ?? '') }),
+        jsx('input', { className: 'al-input al-input-sm', title: 'Cache write $/1M', placeholder: 'Write', value: priceCacheWrite, disabled: saving, onChange: e => setPriceCacheWrite(e?.target?.value ?? '') }),
+        jsx('input', { className: 'al-input al-input-sm', title: 'Output $/1M', placeholder: 'Out', value: priceOut, disabled: saving, onChange: e => setPriceOut(e?.target?.value ?? '') }),
+        jsx('button', { type: 'button', className: 'al-btn al-primary', disabled: saving || !priceModel.trim(), onClick: addPricing, children: 'Save rate' })
+      ] }),
+      Object.keys(customPricing).length ? jsx('div', { className: 'al-details', children: Object.entries(customPricing).map(([k, p]) => jsxs('div', { className: 'al-row', children: [
+        jsx('span', { children: `${k}: $${p.input_per_m ?? p.input ?? 0}/$${p.cached_input_per_m ?? p.cached_input ?? 0}/$${p.cache_write_per_m ?? p.cache_write ?? 0}/$${p.output_per_m ?? p.output ?? 0}` }),
+        jsx('button', { type: 'button', className: 'al-btn al-ghost', disabled: saving, onClick: () => removePricing(k), children: 'Remove' })
+      ] }, k)) }) : jsx('div', { className: 'al-faint', children: 'Using built-in API-equivalent pricing catalog.' })
+    ] })
+  ] });
+}
+function AnalyticsSection({ ctx, runtime, scope, safe, enabled }) {
+  const [windowKey, setWindowKey] = useState('30d');
+  const [metric, setMetric] = useState('cost');
+  const [sourceFilter, setSourceFilter] = useState('');
+  const [showSettings, setShowSettings] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const client = useQueryClient();
+  const summaryQuery = useAnalyticsSummaryQuery(ctx, runtime, scope, { window: windowKey, source: sourceFilter, enabled: safe && enabled });
+  const configQuery = useAnalyticsConfigQuery(ctx, runtime, scope, { enabled: safe && enabled && showSettings });
+  const saveMutation = useAnalyticsConfigMutation(ctx, runtime, scope);
+  const data = summaryQuery.data;
+  const totals = data?.totals ?? null;
+  const buckets = Array.isArray(data?.buckets) ? data.buckets : [];
+  const bySource = Array.isArray(data?.by_source) ? data.by_source : [];
+  const byModel = Array.isArray(data?.by_model) ? data.by_model : [];
+  const unpriced = Array.isArray(data?.unpriced_models) ? data.unpriced_models : [];
+  const maxVal = buckets.reduce((acc, b) => Math.max(acc, metric === 'cost' ? Number(b.cost_usd || 0) : Number(b.total_tokens || 0)), 0) || 1;
+  const forceRefresh = async () => {
+    if (refreshing || !current(runtime, scope)) return;
+    setRefreshing(true);
+    try {
+      await verifyCurrent(runtime, scope);
+      const tz = detectLocalTimeZone();
+      const parts = [`window=${encodeURIComponent(windowKey)}`, `tz=${encodeURIComponent(tz)}`, 'refresh=true'];
+      if (sourceFilter) parts.push(`source=${encodeURIComponent(sourceFilter)}`);
+      const fresh = await ctx.rest(`/analytics/summary?${parts.join('&')}`, { method: 'GET', timeoutMs: 90000 });
+      if (current(runtime, scope)) {
+        client.setQueryData(['accounts-limits', scope.connectionId, scope.profile, scope.epoch, 'analytics-summary', windowKey, sourceFilter || 'all', tz], fresh);
+      }
+    } catch {
+      // Surface via query state on next fetch
+    } finally {
+      setRefreshing(false);
+    }
+  };
+  return jsxs('section', { className: 'al-section', 'aria-label': '90-day cost and token analytics', 'data-analytics-panel': 'true', children: [
+    jsxs('div', { className: 'al-toolbar', children: [
+      jsxs('div', { className: 'al-row', children: [
+        jsx('div', { className: 'al-seg', children: [
+          jsx('button', { type: 'button', className: `al-btn ${metric === 'cost' ? 'al-selected' : ''}`, 'data-analytics-metric': 'cost', onClick: () => setMetric('cost'), children: 'Cost (USD)' }, 'cost'),
+          jsx('button', { type: 'button', className: `al-btn ${metric === 'tokens' ? 'al-selected' : ''}`, 'data-analytics-metric': 'tokens', onClick: () => setMetric('tokens'), children: 'Tokens' }, 'tokens')
+        ] }),
+        jsx('div', { className: 'al-seg', children: ANALYTICS_WINDOWS.map(w => jsx('button', {
+          type: 'button', className: `al-btn ${windowKey === w ? 'al-selected' : ''}`, 'data-analytics-window': w,
+          onClick: () => setWindowKey(w), children: w
+        }, w)) })
+      ] }),
+      jsxs('div', { className: 'al-row', children: [
+        jsx('button', { type: 'button', className: 'al-btn', 'data-analytics-refresh': 'true', disabled: refreshing || summaryQuery.isFetching, onClick: forceRefresh,
+          children: refreshing || summaryQuery.isFetching ? 'Scanning…' : '↻ Rescan logs' }),
+        jsx('button', { type: 'button', className: `al-btn ${showSettings ? 'al-selected' : ''}`, 'data-analytics-settings-toggle': 'true',
+          onClick: () => setShowSettings(v => !v), children: showSettings ? 'Hide pricing & filters' : 'Pricing, aliases & retention' })
+      ] })
+    ] }),
+    summaryQuery.isError ? jsx('p', { role: 'alert', className: 'al-banner al-bad', children: 'Analytics request failed. Ensure the gateway runs accounts-limits v5.0+.' }) : null,
+    !data && summaryQuery.isLoading ? jsx('div', { className: 'al-banner al-info', children: 'Scanning local Hermes, Codex, Claude, and agent usage logs…' }) : null,
+    unpriced.length ? jsx('div', { className: 'al-banner al-warn', children: `Unpriced model(s) detected: ${unpriced.join(', ')}. Add custom pricing or an alias under "Pricing, aliases & retention" to include them in USD totals.` }) : null,
+    totals ? jsxs('div', { children: [
+      jsxs('div', { className: 'al-kpi-grid', children: [
+        jsxs('div', { className: 'al-kpi', children: [
+          jsx('div', { className: 'al-kpi-k', children: `API-Equivalent Cost (${windowKey})` }),
+          jsx('div', { className: 'al-kpi-v', 'data-analytics-total-cost': 'true', children: formatUsd(totals.cost_usd) }),
+          jsx('div', { className: 'al-kpi-sub', children: (totals.usage_status || data.status) === 'partial' ? 'Partial (some models unpriced)' : `Timezone: ${data.time_zone || 'UTC'}` })
+        ] }),
+        jsxs('div', { className: 'al-kpi', children: [
+          jsx('div', { className: 'al-kpi-k', children: `Total Tokens (${windowKey})` }),
+          jsx('div', { className: 'al-kpi-v', 'data-analytics-total-tokens': 'true', children: formatCompactTokens(totals.total_tokens) }),
+          jsx('div', { className: 'al-kpi-sub', children: `In ${formatCompactTokens(totals.input_tokens)} · Out ${formatCompactTokens(totals.output_tokens)}` })
+        ] }),
+        jsxs('div', { className: 'al-kpi', children: [
+          jsx('div', { className: 'al-kpi-k', children: 'Prompt Cache Hit Rate' }),
+          jsx('div', { className: 'al-kpi-v', 'data-analytics-cache-hit': 'true', children: formatCacheHitRate(totals.cache_hit_rate) }),
+          jsx('div', { className: 'al-kpi-sub', children: `Read ${formatCompactTokens(totals.cached_input_tokens)} · Write ${formatCompactTokens(totals.cache_creation_tokens ?? totals.cache_write_tokens)}` })
+        ] }),
+        jsxs('div', { className: 'al-kpi', children: [
+          jsx('div', { className: 'al-kpi-k', children: 'Observed Activity' }),
+          jsx('div', { className: 'al-kpi-v', children: `${Number(totals.turns || 0).toLocaleString('en-US')} turns` }),
+          jsx('div', { className: 'al-kpi-sub', children: `Cache retention: ${data.retention_days === 'unlimited' ? 'Unlimited' : `${data.retention_days ?? 92}d`}` })
+        ] })
+      ] }),
+      jsxs('div', { className: 'al-chart-card', children: [
+        jsxs('div', { className: 'al-section-head', style: { marginBottom: 6 }, children: [
+          jsx('div', { style: { fontWeight: 600 }, children: `${metric === 'cost' ? 'API-Equivalent Cost' : 'Token Volume'} over ${windowKey}${sourceFilter ? ` (${sourceFilter})` : ''}` }),
+          jsx('div', { className: 'al-faint', children: `Peak: ${metric === 'cost' ? formatUsd(maxVal) : formatCompactTokens(maxVal)}` })
+        ] }),
+        buckets.length ? jsxs('div', { children: [
+          jsx('div', { className: 'al-chart', 'data-analytics-chart': 'true', children: buckets.map(b => {
+            const raw = metric === 'cost' ? Number(b.cost_usd || 0) : Number(b.total_tokens || 0);
+            const pct = raw > 0 ? Math.max(3, Math.round((raw / maxVal) * 100)) : 0;
+            const bDenom = Number(b.input_tokens || 0) + Number(b.cached_input_tokens || 0);
+            const bHit = bDenom > 0 ? (Number(b.cached_input_tokens || 0) / bDenom) * 100 : null;
+            const tip = `${b.label || b.key}: ${formatUsd(b.cost_usd)} · ${formatCompactTokens(b.total_tokens)} tokens · ${Number(b.turns || 0)} turns · cache ${formatCacheHitRate(bHit)}`;
+            return jsx('div', { className: 'al-chart-col', title: tip, children: jsx('div', { className: 'al-chart-bar', style: { height: `${pct}%`, opacity: raw > 0 ? 0.88 : 0.14 } }) }, b.key);
+          }) }),
+          jsxs('div', { className: 'al-chart-axis', children: [
+            jsx('span', { children: buckets[0]?.label || buckets[0]?.key || '' }),
+            buckets.length > 2 ? jsx('span', { children: buckets[Math.floor(buckets.length / 2)]?.label || '' }) : null,
+            jsx('span', { children: buckets[buckets.length - 1]?.label || buckets[buckets.length - 1]?.key || '' })
+          ] })
+        ] }) : jsx('div', { className: 'al-faint', children: 'No usage buckets recorded in this window.' })
+      ] }),
+      bySource.length ? jsxs('div', { style: { marginBottom: 16 }, children: [
+        jsxs('div', { className: 'al-section-head', children: [
+          jsx('h2', { className: 'al-h2', children: 'Detected Local Sources on This Machine' }),
+          sourceFilter ? jsx('button', { type: 'button', className: 'al-btn al-ghost', onClick: () => setSourceFilter(''), children: 'Clear source filter' }) : jsx('div', { className: 'al-faint', children: 'Click a source card to filter charts & models.' })
+        ] }),
+        jsx('div', { className: 'al-source-grid', children: bySource.map(src => {
+          const srcId = src.id || src.source;
+          const fcount = src.files_scanned ?? src.files ?? 0;
+          const active = sourceFilter === srcId;
+          return jsxs('button', {
+            type: 'button', className: `al-source-card${active ? ' al-active' : ''}`, 'data-source-card': srcId,
+            onClick: () => setSourceFilter(active ? '' : srcId),
+            children: [
+              jsxs('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, marginBottom: 4 }, children: [
+                jsx('span', { style: { fontWeight: 600 }, children: src.label || srcId }),
+                jsx(Badge, { tone: src.turns > 0 ? 'green' : src.installed ? 'accent' : '', children: src.turns > 0 ? `${fcount} file(s)` : src.installed ? 'Detected' : 'Not found' })
+              ] }),
+              jsx('div', { style: { fontWeight: 650, fontSize: 14 }, children: metric === 'cost' ? formatUsd(src.cost_usd) : formatCompactTokens(src.total_tokens) }),
+              jsx('div', { className: 'al-faint', children: `${Number(src.turns || 0).toLocaleString('en-US')} turns · cache ${formatCacheHitRate(src.cache_hit_rate)}` })
+            ]
+          }, srcId);
+        }) })
+      ] }) : null,
+      jsxs('div', { children: [
+        jsxs('div', { className: 'al-section-head', children: [
+          jsx('h2', { className: 'al-h2', children: 'Usage by Model' }),
+          jsx('div', { className: 'al-faint', children: `${byModel.length} model(s) in ${windowKey}` })
+        ] }),
+        byModel.length ? jsx('div', { className: 'al-table-wrap', children: jsxs('table', { className: 'al-table', children: [
+          jsx('thead', { children: jsxs('tr', { children: [
+            jsx('th', { children: 'Model' }),
+            jsx('th', { children: 'Sources' }),
+            jsx('th', { className: 'al-num', children: 'Turns' }),
+            jsx('th', { className: 'al-num', children: 'Input' }),
+            jsx('th', { className: 'al-num', children: 'Cache Read' }),
+            jsx('th', { className: 'al-num', children: 'Output' }),
+            jsx('th', { className: 'al-num', children: 'Cache %' }),
+            jsx('th', { className: 'al-num', children: 'Est. Cost' })
+          ] }) }),
+          jsx('tbody', { children: byModel.map(row => {
+            const isUnpriced = Boolean(row.unpriced || row.pricing_source === 'unpriced');
+            return jsxs('tr', { children: [
+              jsxs('td', { children: [row.model, isUnpriced ? jsx('span', { style: { marginLeft: 6 }, children: jsx(Badge, { tone: 'yellow', children: 'Unpriced' }) }) : null] }),
+              jsx('td', { className: 'al-faint', children: Array.isArray(row.sources) ? row.sources.join(', ') : (row.source || '') }),
+              jsx('td', { className: 'al-num', children: Number(row.turns || 0).toLocaleString('en-US') }),
+              jsx('td', { className: 'al-num', children: formatCompactTokens(row.input_tokens) }),
+              jsx('td', { className: 'al-num', children: formatCompactTokens(row.cached_input_tokens) }),
+              jsx('td', { className: 'al-num', children: formatCompactTokens(row.output_tokens) }),
+              jsx('td', { className: 'al-num', children: formatCacheHitRate(row.cache_hit_rate) }),
+              jsx('td', { className: 'al-num', style: { fontWeight: 600 }, children: isUnpriced ? '—' : formatUsd(row.cost_usd) })
+            ] }, row.model);
+          }) })
+        ] }) }) : jsx('div', { className: 'al-faint', children: 'No model usage recorded in this time window.' })
+      ] })
+    ] }) : null,
+    showSettings && configQuery.data ? jsx(AnalyticsSettingsPanel, { configData: configQuery.data, saveMutation }) : null
+  ] });
+}
 function AccountsPage({ ctx, runtime, scope }) {
+  const [activeTab, setActiveTab] = useState('limits');
   const status = useScopedQuery(ctx, runtime, scope, 'status');
   const accountsQuery = useScopedQuery(ctx, runtime, scope, 'accounts');
   const backendMissing = isBackendNotFound(runtime, scope, status) || isBackendNotFound(runtime, scope, accountsQuery);
@@ -887,6 +1403,7 @@ function AccountsPage({ ctx, runtime, scope }) {
   const agyQuery = useScopedQuery(ctx, runtime, scope, 'agy', { enabled: !backendMissing && (!hasCatalog || Boolean(agyProvider)) });
   const bindMutation = useSessionBindingMutation(ctx, runtime, scope);
   const recoverMutation = useRecoverMutation(ctx, runtime, scope);
+  const ratioMutation = usePoolRatioMutation(ctx, runtime, scope);
   const client = useQueryClient();
   const controlsState = useValue(runtime.usageControls);
   const controlsKey = scopeKey(scope);
@@ -925,13 +1442,15 @@ function AccountsPage({ ctx, runtime, scope }) {
   const safe = allowed(scope);
   const data = safe && status.data?.profile === scope.targetProfile ? status.data : null;
   const agyData = safe && agyQuery.data?.profile === scope.targetProfile ? agyQuery.data : null;
+  const codexRatioText = formatRatio(data?.pool_ratio);
+  const agyRatioText = formatRatio(agyData?.pool_ratio);
   const message = notice?.key === scopeKey(scope) ? notice.text : '';
   const usageRows = safe ? (usage.data?.accounts ?? []) : [];
   const allControls = { ...controls, refresh, toggle };
   const roles = codexRoles(data, Date.now(), spentKeys(usageRows));
   const codexCount = data?.accounts?.length ?? 0;
   const codexNow = data ? (data.strategy === 'round_robin' && codexCount >= 2
-    ? (codexCount === 2 ? (data.mode === 'pool_ba' ? 'A + B (70/30 · B→A)' : 'A + B (70/30 · A→B)') : `Pool (${codexCount} accts · ${data.primary || data.accounts[0]?.key || 'A'} primary 70/30)`)
+    ? (codexCount === 2 ? (data.mode === 'pool_ba' ? `A + B (${codexRatioText} · B→A)` : `A + B (${codexRatioText} · A→B)`) : `Pool (${codexCount} accts · ${data.primary || data.accounts[0]?.key || 'A'} primary ${codexRatioText})`)
     : (() => {
       const key = Object.keys(roles).find(k => roles[k] === 'in_use');
       const label = data.accounts.find(a => a.key === key)?.label;
@@ -949,8 +1468,8 @@ function AccountsPage({ ctx, runtime, scope }) {
   const hooks = data?.runtime_hooks;
   const hooksWarning = hooks && (hooks.installed === false || hooks.version_mismatch === true || hooks.stale === true)
     ? (hooks.version_mismatch
-      ? `Gateway runtime hooks version mismatch (${hooks.plugin_version || 'unknown'} vs ${data.plugin_version || 'current'}). Restart the Hermes gateway so per-chat pinning and 70/30 pooling match the dashboard.`
-      : 'Gateway runtime hooks are not active on this host. Read-only limits and A/B priority switching still work, but per-chat pinning and 70/30 weighted pooling require enabling and restarting the gateway plugin.')
+      ? `Gateway runtime hooks version mismatch (${hooks.plugin_version || 'unknown'} vs ${data.plugin_version || 'current'}). Restart the Hermes gateway so per-chat pinning and weighted pooling match the dashboard.`
+      : 'Gateway runtime hooks are not active on this host. Read-only limits and A/B priority switching still work, but per-chat pinning and weighted pooling require enabling and restarting the gateway plugin.')
     : '';
   const pill = (k, v, live) => jsxs('div', { className: 'al-pill', children: [
     live ? jsx('span', { className: 'al-dot' }) : null,
@@ -963,14 +1482,21 @@ function AccountsPage({ ctx, runtime, scope }) {
         jsx('h1', { className: 'al-h1', children: 'Accounts & Limits' }),
         jsx('div', { className: 'al-faint', children: `Connection: ${scope.connectionId ?? 'Unresolved'} · Profile: ${scope.profile ?? 'Unresolved'}` })
       ] }),
-      safe && !backendMissing ? jsx('button', { type: 'button', className: 'al-btn', 'data-refresh': 'all', disabled: Boolean(controls.details.all?.loading), onClick: () => refresh('all'), children: controls.details.all?.loading ? 'Refreshing…' : '↻ Refresh all usage' }) : null
+      safe && !backendMissing && activeTab === 'limits' ? jsx('button', { type: 'button', className: 'al-btn', 'data-refresh': 'all', disabled: Boolean(controls.details.all?.loading), onClick: () => refresh('all'), children: controls.details.all?.loading ? 'Refreshing…' : '↻ Refresh all usage' }) : null
     ] }),
+    !backendMissing ? jsxs('div', { className: 'al-tabs', role: 'tablist', 'aria-label': 'Accounts & Limits sections', children: [
+      jsx('button', { type: 'button', role: 'tab', 'aria-selected': activeTab === 'limits', 'data-view-tab': 'limits', className: `al-tab ${activeTab === 'limits' ? 'al-active' : ''}`, onClick: () => setActiveTab('limits'), children: 'Limits & Routing' }),
+      jsx('button', { type: 'button', role: 'tab', 'aria-selected': activeTab === 'analytics', 'data-view-tab': 'analytics', className: `al-tab ${activeTab === 'analytics' ? 'al-active' : ''}`, onClick: () => setActiveTab('analytics'), children: 'Cost & Tokens (90d)' })
+    ] }) : null,
     backendMissing ? jsxs('div', { role: 'alert', className: 'al-banner al-warn', 'data-backend-missing': 'true', children: [
       'Accounts & Limits backend is not installed on this gateway host (HTTP 404). Install and enable the full accounts-limits plugin on the gateway to manage accounts, pools, and live limits.'
+    ] }) : activeTab === 'analytics' ? jsxs('div', { children: [
+      message ? jsx('p', { role: 'status', 'aria-live': 'polite', className: 'al-banner al-info', children: message }) : null,
+      jsx(AnalyticsSection, { ctx, runtime, scope, safe, enabled: activeTab === 'analytics' })
     ] }) : jsxs('div', { children: [
       jsxs('div', { className: 'al-summary', 'aria-label': 'Accounts in use', children: [
         pill('Codex in use', codexNow, Boolean(data && codexCount > 0)),
-        showAgy ? pill('Antigravity live', agyData?.mode === 'pool_ab' ? 'A + B (70/30 · A→B)' : agyData?.mode === 'pool_ba' ? 'A + B (70/30 · B→A)' : agyData?.active ? `Antigravity ${agyData.active}${agyData.active === 'A' ? ' (main)' : ' (secondary)'}` : 'Unknown', Boolean(agyData?.active || agyData?.mode === 'pool_ab' || agyData?.mode === 'pool_ba')) : null,
+        showAgy ? pill('Antigravity live', agyData?.mode === 'pool_ab' ? `A + B (${agyRatioText} · A→B)` : agyData?.mode === 'pool_ba' ? `A + B (${agyRatioText} · B→A)` : agyData?.active ? `Antigravity ${agyData.active}${agyData.active === 'A' ? ' (main)' : ' (secondary)'}` : 'Unknown', Boolean(agyData?.active || agyData?.mode === 'pool_ab' || agyData?.mode === 'pool_ba')) : null,
         showClaude ? pill('Claude', claudeAccounts && claudeAccounts.length > 1 ? `${claudeAccounts.length} accounts linked` : claudeLinked ? 'Subscription' : 'Not linked', claudeLinked) : null
       ] }),
       reason ? jsx('p', { role: status.isError ? 'alert' : 'status', className: `al-banner ${status.isError ? 'al-bad' : 'al-info'}`, children: reason }) : null,
@@ -981,8 +1507,8 @@ function AccountsPage({ ctx, runtime, scope }) {
       safe && usage.isError ? jsx('p', { role: 'alert', className: 'al-banner al-bad', children: 'Usage request failed; any displayed cached values may be stale.' }) : null,
       safe && controls.details.all?.error ? jsx('p', { role: 'alert', className: 'al-banner al-bad', children: 'Refresh all failed; showing last known usage.' }) : null,
       safe && usage.data && isStale(usage.data.fetched_at, 120000) ? jsx('p', { role: 'status', className: 'al-banner al-warn', children: 'Usage snapshot is stale.' }) : null,
-      jsx(CodexSection, { data, reason, busy: Boolean(pending || mutation.isPending), mutation, recoverMutation, runtime, scope, usageRows, controls: allControls }),
-      showAgy ? jsx(AgySection, { ctx, runtime, scope, safe, pending, usageRows, controls: allControls }) : null,
+      jsx(CodexSection, { data, reason, busy: Boolean(pending || mutation.isPending), mutation, recoverMutation, ratioMutation, runtime, scope, usageRows, controls: allControls }),
+      showAgy ? jsx(AgySection, { ctx, runtime, scope, safe, pending, usageRows, controls: allControls, ratioMutation }) : null,
       showClaude ? jsxs('section', { className: 'al-section', 'aria-label': 'Claude', children: [
         jsxs('div', { className: 'al-section-head', children: [
           jsx('h2', { className: 'al-h2', children: 'Claude' }),
@@ -1044,7 +1570,7 @@ function StatusChip({ ctx, runtime }) {
       ? (allowed(scope) ? 'unavailable / stale' : 'offline')
       : query.data.mode === 'none'
         ? 'no Codex linked'
-        : `Codex ${modeLabel(query.data.mode)}`;
+        : `Codex ${modeLabel(query.data.mode, query.data.pool_ratio)}`;
   return jsx('button', { type: 'button', style: { color: 'var(--ui-text-secondary)', padding: '0 6px' },
     title: missing ? 'Install accounts-limits on the gateway host' : (reason || 'Open Accounts & Limits'), onClick: () => host.navigate(PATH),
     children: `Accounts · ${label}` });

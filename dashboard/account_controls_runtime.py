@@ -17,7 +17,9 @@ from __future__ import annotations
 import base64
 from contextlib import contextmanager
 import json
+import math
 import os
+import re
 import shutil
 import threading
 import time
@@ -35,7 +37,7 @@ try:
 except ImportError:  # POSIX
     msvcrt = None  # type: ignore[assignment]
 
-PLUGIN_VERSION: str = '4.2.0'
+PLUGIN_VERSION: str = '5.0.0'
 _LOCAL_LOCKS_GUARD = threading.Lock()
 _LOCAL_LOCKS: dict[str, threading.RLock] = {}
 _RUNTIME_HOOKS_TOUCH_AT: float = 0.0
@@ -49,7 +51,11 @@ _LAST_SESSION_RUNTIME_CACHE: dict[tuple[str, str, str], tuple[str | None, str | 
 CODEX_KNOWN_LABELS: dict[str, str] = {}
 GENERIC_CODEX_LABELS: frozenset[str] = frozenset({'', 'device_code', 'unlabelled', 'default', 'codex'})
 AGY_KNOWN_SLOTS: tuple[str, ...] = ('A', 'B')
-WEIGHTED_RATIO: tuple[int, int] = (70, 30)
+DEFAULT_WEIGHTED_RATIO: tuple[int, int] = (70, 30)
+WEIGHTED_RATIO: tuple[int, int] = DEFAULT_WEIGHTED_RATIO
+POOL_RATIO_PRESETS: tuple[tuple[int, int], ...] = ((50, 50), (60, 40), (70, 30), (80, 20), (90, 10))
+POOL_RATIO_MIN_PCT: int = 5
+POOL_RATIO_MAX_PCT: int = 95
 # 7 primary (0) + 3 secondary (1) per 10-step cycle; smoothly interleaved.
 WEIGHTED_SCHEDULE_70_30: tuple[int, ...] = (0, 0, 1, 0, 0, 1, 0, 0, 1, 0)
 CLOCK_PRIME_WINDOW_SECONDS: float = 5.0 * 3600.0
@@ -107,6 +113,10 @@ def bindings_path(home: Path | str | None = None) -> Path:
 
 def pool_state_path(home: Path | str | None = None) -> Path:
     return controls_dir(home) / 'pool-state.json'
+
+
+def pool_config_path(home: Path | str | None = None) -> Path:
+    return controls_dir(home) / 'pool-config.json'
 
 
 def codex_mode_path(home: Path | str | None = None) -> Path:
@@ -534,7 +544,175 @@ def dedupe_codex_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Codex mode persistence (preserves pool_ab / pool_ba + 70/30 ratio cleanly)
+# Configurable weighted pool ratios & smooth schedule builder
+# ---------------------------------------------------------------------------
+
+def normalize_pool_ratio(value: Any) -> tuple[int, int]:
+    """Validate and normalize a primary/secondary weighted pool ratio.
+
+    Accepts [p, s], (p, s), {'primary': p, 'secondary': s}, '60/40', '50-50',
+    or a single primary percentage int (e.g. 60 -> (60, 40)).
+    Enforces integer percentages summing to 100 with primary in [5, 95].
+    """
+    p: int | None = None
+    s: int | None = None
+    if isinstance(value, bool):
+        raise ValueError('Pool ratio must be a valid primary/secondary split (5-95%).')
+    if isinstance(value, int):
+        p = value
+        s = 100 - value
+    elif isinstance(value, str):
+        raw = value.strip()
+        m = re.fullmatch(r'(\d{1,3})\s*[/:-]\s*(\d{1,3})', raw)
+        if m:
+            p, s = int(m.group(1)), int(m.group(2))
+        elif re.fullmatch(r'(\d{1,3})%?', raw):
+            p = int(raw.rstrip('%'))
+            s = 100 - p
+        else:
+            raise ValueError(f'Invalid pool ratio format: {value!r}')
+    elif isinstance(value, (list, tuple)) and len(value) == 2:
+        if isinstance(value[0], bool) or isinstance(value[1], bool):
+            raise ValueError('Pool ratio entries must be integers.')
+        try:
+            p = int(value[0])
+            s = int(value[1])
+        except (TypeError, ValueError) as exc:
+            raise ValueError('Pool ratio entries must be integers.') from exc
+    elif isinstance(value, dict):
+        raw_p = value.get('primary', value.get('primary_pct'))
+        raw_s = value.get('secondary', value.get('secondary_pct'))
+        if isinstance(raw_p, bool) or isinstance(raw_s, bool):
+            raise ValueError('Pool ratio entries must be integers.')
+        if raw_p is not None:
+            try:
+                p = int(raw_p)
+                s = int(raw_s) if raw_s is not None else (100 - p)
+            except (TypeError, ValueError) as exc:
+                raise ValueError('Pool ratio entries must be integers.') from exc
+    if p is None or s is None:
+        raise ValueError('Pool ratio must specify a primary/secondary split summing to 100.')
+    if p + s != 100:
+        raise ValueError(f'Pool ratio must sum to 100 (got {p}/{s}).')
+    if p < POOL_RATIO_MIN_PCT or p > POOL_RATIO_MAX_PCT:
+        raise ValueError(f'Primary pool share must be between {POOL_RATIO_MIN_PCT}% and {POOL_RATIO_MAX_PCT}% (got {p}%).')
+    return (p, s)
+
+
+def build_weighted_schedule(primary_pct: int, secondary_pct: int | None = None) -> tuple[int, ...]:
+    """Build a deterministic, smoothly interleaved schedule for any primary/secondary split.
+
+    0 = primary account, 1 = secondary/other accounts.
+    Preserves exact WEIGHTED_SCHEDULE_70_30 for (70, 30).
+    """
+    p_pct, s_pct = normalize_pool_ratio((primary_pct, 100 - primary_pct) if secondary_pct is None else (primary_pct, secondary_pct))
+    if (p_pct, s_pct) == (70, 30):
+        return WEIGHTED_SCHEDULE_70_30
+    g = math.gcd(p_pct, s_pct)
+    p = p_pct // g
+    s = s_pct // g
+    total = p + s
+    out: list[int] = []
+    used_p = 0
+    for step_idx in range(1, total + 1):
+        if used_p * total < step_idx * p:
+            out.append(0)
+            used_p += 1
+        else:
+            out.append(1)
+    return tuple(out)
+
+
+def read_pool_ratio(home: Path | str | None = None, provider: str = 'openai-codex') -> tuple[int, int]:
+    """Read configured weighted pool ratio for a provider (defaults to 70/30)."""
+    cfg = _read_json_unlocked(pool_config_path(home), {})
+    raw_ratios = cfg.get('ratios') if isinstance(cfg, dict) else None
+    ratios: dict[str, Any] = raw_ratios if isinstance(raw_ratios, dict) else {}
+    raw = ratios.get(provider)
+    if raw is not None:
+        try:
+            return normalize_pool_ratio(raw)
+        except ValueError:
+            pass
+    if provider == 'openai-codex':
+        cmode = read_codex_mode(home)
+        raw_c = cmode.get('ratio') if isinstance(cmode, dict) else None
+        if raw_c is not None:
+            try:
+                return normalize_pool_ratio(raw_c)
+            except ValueError:
+                pass
+    elif provider == 'antigravity-subscription-directsdk':
+        amode = _read_json_unlocked(agy_controls_dir(home) / 'mode.json', {})
+        raw_a = amode.get('ratio') if isinstance(amode, dict) else None
+        if raw_a is not None:
+            try:
+                return normalize_pool_ratio(raw_a)
+            except ValueError:
+                pass
+    return DEFAULT_WEIGHTED_RATIO
+
+
+def read_pool_config(home: Path | str | None = None) -> dict[str, Any]:
+    """Return full weighted-pool configuration (per-provider ratios, presets, bounds)."""
+    codex_ratio = read_pool_ratio(home, 'openai-codex')
+    agy_ratio = read_pool_ratio(home, 'antigravity-subscription-directsdk')
+    return {
+        'ratios': {
+            'openai-codex': [codex_ratio[0], codex_ratio[1]],
+            'antigravity-subscription-directsdk': [agy_ratio[0], agy_ratio[1]],
+        },
+        'default_ratio': [DEFAULT_WEIGHTED_RATIO[0], DEFAULT_WEIGHTED_RATIO[1]],
+        'presets': [[p, s] for p, s in POOL_RATIO_PRESETS],
+        'min_pct': POOL_RATIO_MIN_PCT,
+        'max_pct': POOL_RATIO_MAX_PCT,
+    }
+
+
+def write_pool_ratio(
+    home: Path | str | None,
+    provider: str,
+    ratio: Any,
+) -> tuple[int, int]:
+    """Persist a validated custom weighted pool ratio for a provider."""
+    if not isinstance(provider, str) or not provider.strip():
+        raise ValueError('provider is required.')
+    prov = provider.strip()
+    norm = normalize_pool_ratio(ratio)
+    path = pool_config_path(home)
+    with portable_file_lock(path, timeout=5.0):
+        cfg = _read_json_unlocked(path, {})
+        if not isinstance(cfg, dict):
+            cfg = {}
+        ratios = cfg.get('ratios')
+        if not isinstance(ratios, dict):
+            ratios = {}
+            cfg['ratios'] = ratios
+        ratios[prov] = [norm[0], norm[1]]
+        cfg['updated_at'] = now_iso()
+        _write_json_atomic(path, cfg)
+    # Keep legacy provider mode files in sync when present
+    if prov == 'openai-codex':
+        cpath = codex_mode_path(home)
+        with portable_file_lock(cpath, timeout=5.0):
+            cdoc = _read_json_unlocked(cpath, {})
+            if isinstance(cdoc, dict) and cdoc:
+                cdoc['ratio'] = [norm[0], norm[1]]
+                cdoc['updated_at'] = now_iso()
+                _write_json_atomic(cpath, cdoc)
+    elif prov == 'antigravity-subscription-directsdk':
+        apath = agy_controls_dir(home) / 'mode.json'
+        with portable_file_lock(apath, timeout=5.0):
+            adoc = _read_json_unlocked(apath, {})
+            if isinstance(adoc, dict) and adoc:
+                adoc['ratio'] = [norm[0], norm[1]]
+                adoc['updated_at'] = now_iso()
+                _write_json_atomic(apath, adoc)
+    return norm
+
+
+# ---------------------------------------------------------------------------
+# Codex mode persistence (preserves pool_ab / pool_ba + configured ratio cleanly)
 # ---------------------------------------------------------------------------
 
 def read_codex_mode(home: Path | str | None = None) -> dict[str, Any]:
@@ -547,13 +725,15 @@ def write_codex_mode(
     *,
     primary: str | None = None,
     primary_id: str | None = None,
+    ratio: Any = None,
 ) -> None:
     if primary is None:
         primary = 'B' if mode in ('b_first', 'pool_ba') else 'A'
+    effective_ratio = normalize_pool_ratio(ratio) if ratio is not None else read_pool_ratio(home, 'openai-codex')
     payload: dict[str, Any] = {
         'mode': mode,
         'primary': primary,
-        'ratio': list(WEIGHTED_RATIO),
+        'ratio': [effective_ratio[0], effective_ratio[1]],
         'updated_at': now_iso(),
     }
     if primary_id:
@@ -561,6 +741,8 @@ def write_codex_mode(
     path = codex_mode_path(home)
     with portable_file_lock(path, timeout=5.0):
         _write_json_atomic(path, payload)
+    if ratio is not None:
+        write_pool_ratio(home, 'openai-codex', effective_ratio)
 
 
 def resolve_codex_primary_id(home: Path | str | None, deduped: dict[str, Any]) -> str | None:
@@ -593,11 +775,12 @@ def select_weighted_pool_slot(
     now: float | None = None,
     record: bool = True,
     legacy_key_map: dict[str, str] | None = None,
+    ratio: Any = None,
 ) -> tuple[str | None, str]:
-    """Select next account key/id for a pooled provider using clock-priming + 70/30 split.
+    """Select next account key/id for a pooled provider using clock-priming + configured split.
 
     Returns (selected_key, reason) where reason is one of:
-      'none' | 'failover_sole' | 'clock_prime' | 'weighted_70_30'
+      'none' | 'failover_sole' | 'clock_prime' | 'weighted_<p>_<s>' (e.g. 'weighted_70_30', 'weighted_50_50')
     """
     # Deduplicate preserving order
     avail: list[str] = []
@@ -606,6 +789,10 @@ def select_weighted_pool_slot(
             avail.append(k)
     if not avail:
         return None, 'none'
+
+    p_pct, s_pct = normalize_pool_ratio(ratio) if ratio is not None else read_pool_ratio(home, provider)
+    schedule = build_weighted_schedule(p_pct, s_pct)
+    weighted_reason = f'weighted_{p_pct}_{s_pct}'
 
     ts = time.time() if now is None else float(now)
     state_file = pool_state_path(home)
@@ -649,9 +836,9 @@ def select_weighted_pool_slot(
         _migrate_primed(primed)
 
         # Phase 1: Clock-priming — ensure every healthy account's 5-hour window is started
-        # together (primary first, then secondary/others) before entering the 70/30 loop.
+        # together (primary first, then secondary/others) before entering the weighted loop.
         chosen: str | None = None
-        reason = 'weighted_70_30'
+        reason = weighted_reason
         for key in ordered:
             last_primed = float(primed.get(key, 0.0) or 0.0)
             if ts - last_primed >= CLOCK_PRIME_WINDOW_SECONDS:
@@ -661,10 +848,10 @@ def select_weighted_pool_slot(
                     primed[key] = ts
                 break
 
-        # Phase 2: All healthy accounts primed within current 5-hour window -> 70/30 schedule.
+        # Phase 2: All healthy accounts primed within current 5-hour window -> configured weighted schedule.
         if chosen is None:
             step = int(pstate.get('weighted_step', 0) or 0)
-            slot_kind = WEIGHTED_SCHEDULE_70_30[step % len(WEIGHTED_SCHEDULE_70_30)]
+            slot_kind = schedule[step % len(schedule)]
             if slot_kind == 0:
                 chosen = ordered[0]
             else:
@@ -674,13 +861,13 @@ def select_weighted_pool_slot(
                 if record:
                     pstate['secondary_cursor'] = (sec_cursor + 1) % len(secondaries)
             if record:
-                pstate['weighted_step'] = (step + 1) % len(WEIGHTED_SCHEDULE_70_30)
+                pstate['weighted_step'] = (step + 1) % len(schedule)
 
         if record:
             pstate['last_selected'] = chosen
             pstate['last_reason'] = reason
             pstate['last_selected_at'] = ts
-            pstate['ratio'] = list(WEIGHTED_RATIO)
+            pstate['ratio'] = [p_pct, s_pct]
             _write_json_atomic(state_file, state)
         return chosen, reason
     finally:
@@ -1234,7 +1421,7 @@ def discover_all_providers(
             'label': 'OpenAI Codex',
             'kind': 'credential_pool',
             'mode': cmode,
-            'pool_ratio': list(WEIGHTED_RATIO),
+            'pool_ratio': list(read_pool_ratio(base, 'openai-codex')),
             'capabilities': {
                 'pin': len(accts) >= 1,
                 'pool': len(accts) >= 2,
@@ -1299,7 +1486,7 @@ def discover_all_providers(
             'kind': 'isolated_home',
             'mode': agy_mode,
             'active': agy_live,
-            'pool_ratio': list(WEIGHTED_RATIO),
+            'pool_ratio': list(read_pool_ratio(base, 'antigravity-subscription-directsdk')),
             'capabilities': {
                 'pin': agy_pin and len(agy_accts) >= 1,
                 'pool': agy_pool and len(agy_accts) >= 2,

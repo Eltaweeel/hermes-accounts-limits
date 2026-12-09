@@ -2,6 +2,19 @@
 
 All notable changes to **Accounts & Limits** are documented in this file.
 
+## [5.0.0] - 2026-12-09
+
+### Added
+- **90-day Cost, Token & Cache Analytics (`dashboard/usage_analytics.py`):** T3 Code-inspired multi-source local usage analytics across **Hermes Agent** (all profiles' `state.db`), **Codex CLI**, **Claude Code**, **OpenCode**, **Pi Agent**, **Grok Build**, and **Antigravity** — with `24h`, `7d`, `30d`, and `90d` windows, IANA timezone DST-safe hourly/daily bucketing, prompt cache hit-rate metrics, API-equivalent USD cost estimation, and an incremental mtime/size local retention cache (default 92 days, configurable from 7–3650 days or `unlimited`).
+- **Custom Model Pricing, Aliases & Filtering:** Configure per-model USD/1M overrides (`input_per_m`, `cached_input_per_m`, `cache_write_per_m`, `output_per_m`), `Map to` alias normalization, include/exclude model filters, and per-source scanner toggles via `GET/POST /analytics/config`, the Desktop UI, or the companion skill CLI.
+- **User-Configurable Weighted Pooling Ratios:** Replace fixed `70/30` with per-provider configurable primary/secondary splits (`50/50`, `60/40`, `70/30`, `80/20`, `90/10` presets or any custom `5–95%` integer split summing to 100) persisted in `$HERMES_HOME/account-controls/pool-config.json`, exposed via `POST /pool/ratio`, optional `pool_ratio` on `POST /mode` and `POST /antigravity/mode`, and live `PoolRatioControl` widgets in the Desktop UI — while preserving 5-hour clock priming and 100% auto-failover.
+- **Machine Inventory & Companion Shareable Skill (`skills/accounts-limits/`):** Bundled `SKILL.md` + `scripts/accounts_usage_cli.py` and `GET /inventory` endpoint so anyone installing the plugin + skill on their own machine or VPS can automatically discover every active subscription/account, inspect live limits, query 90-day analytics, and adjust weighted pool ratios from chat or CLI with zero secrets printed.
+- **Desktop UI Analytics Tab:** Top-level `Limits & Routing` and `Cost & Tokens (90d)` tabs with KPI cards, interactive hourly/daily bar chart, clickable local-source filter cards, per-model breakdown table with unpriced-model badges, and inline pricing/alias/retention settings.
+
+### Changed
+- `install.sh`, `Install-Windows.ps1`, and `build-windows.py` now bundle and install `dashboard/usage_analytics.py` and the companion `skills/accounts-limits` skill automatically.
+- Dynamic ratio formatting across status pills, composer picker labels, Codex/Antigravity cards, and CLI output (default remains `70/30`).
+
 ## [4.2.0] - 2026-12-08
 
 ### Added

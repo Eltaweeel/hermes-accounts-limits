@@ -1,12 +1,14 @@
-# Accounts & Limits for Hermes (`v4.2.0`)
+# Accounts & Limits for Hermes (`v5.0.0`)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Unified multi-account visibility, 70/30 weighted pooling with 5-hour clock priming, per-chat account pinning with automatic failover, and live subscription usage limits for **Hermes Agent** and **Hermes Desktop**.
+Unified multi-account visibility, **user-configurable weighted pooling** with 5-hour clock priming, per-chat account pinning with automatic failover, **90-day cost & token analytics**, live subscription usage limits, and a **companion shareable Hermes skill** for **Hermes Agent** and **Hermes Desktop**.
 
 ## Features
-- **Automatic account discovery on any Hermes setup & profile:** Discovers linked accounts on the active Hermes gateway and profile (OpenAI Codex, Antigravity, Claude, and other providers in `auth.json`) — works with 1, 2, or N accounts and any account labels. Unlinked provider sections stay hidden.
-- **70/30 weighted pooling + 5-hour clock priming (2+ Codex accounts):** Primes both rolling 5-hour windows early, splits new selections 70/30 (primary/secondary), deduplicates duplicate-principal Codex rows without modifying `auth.json`, and fails over 100% seamlessly when an account hits its limit.
+- **Automatic account discovery on any machine & profile:** Discovers linked accounts on the active Hermes gateway and profile (OpenAI Codex, Antigravity, Claude, and other providers in `auth.json`) — works with 1, 2, or N accounts and any account labels. Unlinked provider sections stay hidden.
+- **90-day Cost, Token & Cache Analytics (`Cost & Tokens (90d)` tab & `/analytics/summary`):** T3 Code-inspired local usage analytics across **Hermes Agent** (all profiles' `state.db`), **Codex CLI**, **Claude Code**, **OpenCode**, **Pi Agent**, **Grok Build**, and **Antigravity**. Includes `24h`, `7d`, `30d`, and `90d` windows, IANA timezone DST-safe hourly/daily bar charts, prompt cache hit-rate metrics, API-equivalent USD cost estimation, configurable local retention cache (default `92 days`, up to `unlimited`), custom model pricing overrides, `Map to` model aliases, and include/exclude model filters.
+- **User-configurable weighted pooling + 5-hour clock priming:** Primes both rolling 5-hour windows early, splits new selections by your chosen primary/secondary ratio (presets `50/50`, `60/40`, `70/30`, `80/20`, `90/10` or any custom `5–95%` integer split summing to `100`, configured independently per provider), deduplicates duplicate-principal Codex rows without modifying `auth.json`, and fails over 100% seamlessly when an account hits its limit.
+- **Bundled companion Hermes skill (`skills/accounts-limits/`):** Installed automatically by `install.sh` and `Install-Windows.ps1`. Lets any user ask Hermes in chat — or run `accounts_usage_cli.py` directly on their VPS/workstation — to inventory all active subscriptions and accounts, check live limits, inspect 90-day cost/token analytics, or update weighted pool ratios with zero secrets ever printed.
 - **Per-chat account pinning in the composer:** Native portaled Radix `DropdownMenu` matching Hermes Desktop's light and dark themes, keyed by stable credential row IDs so slot re-ordering never silently redirects a pinned chat. Auto-failover stays active on quota exhaustion with a live badge.
 - **Safe routing updates & one-click recovery:** Preflights `config.yaml` before mutating `auth.json`, creates `credential_pool_strategies` automatically when absent, and exposes `POST /recover` (plus a UI recovery button) if an interrupted update ever leaves a pending lock marker.
 - **Multi-gateway & multi-profile ready:** Switching Hermes Desktop connections or profiles isolates all caches and mutations by connection + profile. On remote gateways where the backend plugin is not installed (HTTP 404), the UI stops polling, hides the composer picker, and displays an explicit install notice.
@@ -55,9 +57,18 @@ hermes plugins enable accounts-limits
 2. In **Hermes Desktop**, press **Ctrl+K → Reload desktop plugins** and enable **Accounts & Limits** under **Settings → Plugins**.
 
 ## Connecting to Multiple Gateways & Reverse Proxies
-- Install the full plugin on each Hermes gateway/server where you want live usage limits, 70/30 pooling, and per-chat pinning.
+- Install the full plugin on each Hermes gateway/server where you want live usage limits, configurable weighted pooling, 90-day analytics, and per-chat pinning.
 - Install the Desktop UI once on your workstation (`--desktop-only` / `-DesktopOnly`).
 - **TLS-terminating reverse proxies:** Write requests validate the browser `Origin` against `request.base_url` and Hermes's configured public URL (`resolve_public_url` / `HERMES_PUBLIC_URL`). If your gateway sits behind an HTTPS reverse proxy forwarding plain HTTP internally, configure Hermes's public URL so same-origin writes are recognized.
+
+## Companion Skill & CLI Usage
+Running `install.sh` or `Install-Windows.ps1` also installs the `accounts-limits` skill into `$HERMES_HOME/skills/accounts-limits/`. You can ask Hermes directly in chat (*"show all accounts and 90-day usage on this machine"* or *"set Codex weighted pooling to 60/40"*) or run the CLI directly:
+```bash
+python3 ~/.hermes/skills/accounts-limits/scripts/accounts_usage_cli.py inventory --window 30d
+python3 ~/.hermes/skills/accounts-limits/scripts/accounts_usage_cli.py analytics --window 90d
+python3 ~/.hermes/skills/accounts-limits/scripts/accounts_usage_cli.py limits --refresh
+python3 ~/.hermes/skills/accounts-limits/scripts/accounts_usage_cli.py pool-ratio --provider openai-codex --set 60/40
+```
 
 ## Upgrade & Uninstall
 
@@ -66,24 +77,28 @@ Pull the latest release (or extract the new ZIP) and re-run `bash install.sh` or
 
 ### Uninstall
 1. Disable the plugin: `hermes plugins disable accounts-limits` (and toggle off in Hermes Desktop Settings → Plugins).
-2. Remove the installed plugin directories:
+2. Remove the installed directories:
    - `$HERMES_HOME/plugins/accounts-limits`
    - `$HERMES_HOME/desktop-plugins/accounts-limits`
+   - `$HERMES_HOME/skills/accounts-limits`
 3. *(Optional)* Remove plugin state files under `$HERMES_HOME/account-controls/` (your `auth.json` and `config.yaml` remain intact).
 4. Restart your Hermes gateway and reload desktop plugins.
 
 ## Files Written by This Plugin
 All runtime state lives inside `$HERMES_HOME` (never inside the plugin directory):
 - `$HERMES_HOME/account-controls/session-bindings.json` — per-chat account pins (keyed by stable credential row ID) and failover runtime badges
-- `$HERMES_HOME/account-controls/pool-state.json` — 70/30 weighted rotation step and 5-hour clock-priming timestamps
+- `$HERMES_HOME/account-controls/pool-config.json` — per-provider weighted pooling ratios (default `70/30`, configurable `5–95%` primary/secondary)
+- `$HERMES_HOME/account-controls/pool-state.json` — weighted rotation step and 5-hour clock-priming timestamps
 - `$HERMES_HOME/account-controls/codex-mode.json` — active Codex routing mode metadata and primary row ID
+- `$HERMES_HOME/account-controls/usage-analytics-config.json` — analytics retention days, enabled local sources, custom model pricing, model aliases, and include/exclude filters
+- `$HERMES_HOME/account-controls/usage-analytics-cache.json` — incremental mtime/size local usage rollup cache for fast `24h`/`7d`/`30d`/`90d` queries
 - `$HERMES_HOME/account-controls/runtime-hooks.json` — process-level runtime hook health, seam, and plugin version
 - `$HERMES_HOME/account-controls/antigravity/{mode.json,accounts/,backups/}` — Antigravity slot metadata and rolling token backups (last 10 kept)
 - `$HERMES_HOME/accounts-limits.pending.json` — temporary metadata-only recovery journal during a two-file Codex routing change (deleted automatically on success; recoverable via `POST /recover`)
 - `$HERMES_HOME/config.yaml` & `$HERMES_HOME/auth.json` — updated only when you explicitly change Codex routing mode (only `credential_pool_strategies.openai-codex` and Codex row `priority` fields are touched)
 
 ## Limitations & Compatibility
-- **Core hook seam:** Per-chat pinning, duplicate-principal deduplication, and 70/30 weighted clock-priming hook into Hermes's credential pool selection internals (`_strategy_pick` / `_record_pick`, with fallback to `_select_unlocked`). If a future Hermes release changes these internals, the plugin degrades safely to native routing and surfaces hook status in the UI.
+- **Core hook seam:** Per-chat pinning, duplicate-principal deduplication, and configurable weighted clock-priming hook into Hermes's credential pool selection internals (`_strategy_pick` / `_record_pick`, with fallback to `_select_unlocked`). If a future Hermes release changes these internals, the plugin degrades safely to native routing and surfaces hook status in the UI.
 - **Per-provider pinning:** OpenAI Codex pinning works out of the box via the plugin's gateway hooks. Antigravity and Claude pinning are enabled only when a compatible provider consumer is detected on the gateway; otherwise those providers are surfaced as read-only and reject pin writes with HTTP 422.
 
 ## Privacy & Security

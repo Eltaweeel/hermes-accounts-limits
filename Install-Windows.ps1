@@ -31,6 +31,19 @@ if ($HasBackend -and -not $DesktopOnly) {
     Write-Host "Installed Accounts & Limits full Hermes plugin to $PluginDir"
 }
 
+$SkillSrc = Join-Path $ScriptDir 'skills\accounts-limits\SKILL.md'
+if (Test-Path $SkillSrc) {
+    $SkillDir = Join-Path $HermesHome 'skills\accounts-limits'
+    $SkillScriptsDir = Join-Path $SkillDir 'scripts'
+    New-Item -ItemType Directory -Force -Path $SkillScriptsDir | Out-Null
+    Copy-Item -Force $SkillSrc (Join-Path $SkillDir 'SKILL.md')
+    $SkillCliSrc = Join-Path $ScriptDir 'skills\accounts-limits\scripts\accounts_usage_cli.py'
+    if (Test-Path $SkillCliSrc) {
+        Copy-Item -Force $SkillCliSrc (Join-Path $SkillScriptsDir 'accounts_usage_cli.py')
+    }
+    Write-Host "Installed Accounts & Limits companion skill to $SkillDir"
+}
+
 if ($FullInstalled -and -not $SkipEnable) {
     $hermesCmd = Get-Command hermes -ErrorAction SilentlyContinue
     if ($hermesCmd) {

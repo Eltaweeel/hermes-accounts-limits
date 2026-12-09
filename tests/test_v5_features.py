@@ -1,0 +1,393 @@
+"""Comprehensive v5.0.0 backend tests: configurable weighted pooling, 90-day analytics & companion CLI."""
+from __future__ import annotations
+
+import importlib.util
+import json
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+ROOT = Path(__file__).resolve().parent.parent
+DASH = ROOT / 'dashboard'
+CLI_PATH = ROOT / 'skills' / 'accounts-limits' / 'scripts' / 'accounts_usage_cli.py'
+
+
+def _load_mod(name: str, path: Path):
+    existing = sys.modules.get(name)
+    if existing is not None:
+        return existing
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+RT = _load_mod('accounts_limits._runtime', DASH / 'account_controls_runtime.py')
+sys.modules.setdefault('account_controls_runtime', RT)
+UA = _load_mod('accounts_limits._usage_analytics', DASH / 'usage_analytics.py')
+API = _load_mod('accounts_limits._plugin_api_v5_test', DASH / 'plugin_api.py')
+
+
+def _seed_hermes_home(tmp: Path) -> None:
+    (tmp / 'config.yaml').write_text(
+        'credential_pool_strategies:\n  openai-codex: round_robin\n',
+        encoding='utf-8',
+    )
+    auth = {
+        'credential_pool': {
+            'openai-codex': [
+                {
+                    'id': 'row_a_001',
+                    'label': 'Account Alpha',
+                    'priority': 1,
+                    'access_token': 'tok-a',
+                    'account_id': 'acct-alpha',
+                    'last_status': 'ok',
+                },
+                {
+                    'id': 'row_b_002',
+                    'label': 'Account Beta',
+                    'priority': 2,
+                    'access_token': 'tok-b',
+                    'account_id': 'acct-beta',
+                    'last_status': 'ok',
+                },
+            ]
+        }
+    }
+    (tmp / 'auth.json').write_text(json.dumps(auth), encoding='utf-8')
+
+
+def _seed_usage_sources(hermes_home: Path, user_home: Path) -> None:
+    now = datetime.now(timezone.utc)
+    t_recent = (now - timedelta(hours=2)).replace(minute=15, second=0, microsecond=0)
+    t_mid = (now - timedelta(days=5)).replace(hour=10, minute=0, second=0, microsecond=0)
+    t_old = (now - timedelta(days=45)).replace(hour=14, minute=0, second=0, microsecond=0)
+
+    # 1. Hermes state.db
+    db_path = hermes_home / 'state.db'
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        '''CREATE TABLE sessions (
+            id TEXT PRIMARY KEY,
+            model TEXT,
+            started_at REAL,
+            ended_at REAL,
+            input_tokens INTEGER,
+            output_tokens INTEGER,
+            cache_read_tokens INTEGER,
+            cache_write_tokens INTEGER,
+            reasoning_tokens INTEGER,
+            estimated_cost_usd REAL
+        )'''
+    )
+    conn.execute(
+        '''CREATE TABLE session_model_usage (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT,
+            model TEXT,
+            first_seen REAL,
+            last_seen REAL,
+            input_tokens INTEGER,
+            output_tokens INTEGER,
+            cache_read_tokens INTEGER,
+            cache_write_tokens INTEGER,
+            reasoning_tokens INTEGER,
+            estimated_cost_usd REAL,
+            call_count INTEGER
+        )'''
+    )
+    conn.execute(
+        'INSERT INTO sessions VALUES (?,?,?,?,?,?,?,?,?,?)',
+        ('s1', 'gpt-5.4', t_recent.timestamp(), t_recent.timestamp() + 60, 100_000, 20_000, 400_000, 0, 5_000, 0.0),
+    )
+    conn.execute(
+        'INSERT INTO session_model_usage (session_id, model, first_seen, last_seen, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, estimated_cost_usd, call_count) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+        ('s1', 'gpt-5.4', t_recent.timestamp(), t_recent.timestamp() + 30, 100_000, 20_000, 400_000, 0, 5_000, 0.0, 2),
+    )
+    conn.execute(
+        'INSERT INTO session_model_usage (session_id, model, first_seen, last_seen, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, estimated_cost_usd, call_count) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+        ('s2', 'my-custom-mystery-model', t_old.timestamp(), t_old.timestamp() + 10, 50_000, 10_000, 0, 0, 0, 0.0, 1),
+    )
+    conn.commit()
+    conn.close()
+
+    # 2. Codex CLI JSONL
+    codex_dir = user_home / '.codex' / 'sessions' / '2026' / '12'
+    codex_dir.mkdir(parents=True, exist_ok=True)
+    codex_lines = [
+        json.dumps({'timestamp': t_mid.isoformat(), 'type': 'turn_context', 'payload': {'model': 'gpt-5.4'}}),
+        json.dumps({
+            'timestamp': t_mid.isoformat(),
+            'type': 'event_msg',
+            'payload': {
+                'type': 'token_count',
+                'info': {
+                    'last_token_usage': {
+                        'input_tokens': 250_000,
+                        'cached_input_tokens': 200_000,
+                        'output_tokens': 15_000,
+                        'reasoning_output_tokens': 2_000,
+                    }
+                },
+            },
+        }),
+    ]
+    (codex_dir / 'rollout-1.jsonl').write_text('\n'.join(codex_lines) + '\n', encoding='utf-8')
+
+    # 3. Claude Code JSONL
+    claude_dir = user_home / '.claude' / 'projects' / 'proj-a'
+    claude_dir.mkdir(parents=True, exist_ok=True)
+    claude_lines = [
+        json.dumps({
+            'timestamp': t_recent.isoformat(),
+            'type': 'assistant',
+            'message': {
+                'id': 'msg_01',
+                'model': 'claude-sonnet-4-5',
+                'usage': {
+                    'input_tokens': 10_000,
+                    'cache_read_input_tokens': 90_000,
+                    'cache_creation_input_tokens': 20_000,
+                    'output_tokens': 5_000,
+                },
+            },
+        })
+    ]
+    (claude_dir / 'session-1.jsonl').write_text('\n'.join(claude_lines) + '\n', encoding='utf-8')
+
+
+class ConfigurablePoolRatioTests(unittest.TestCase):
+    def test_normalize_and_schedule_ratios(self):
+        self.assertEqual(RT.normalize_pool_ratio('50/50'), (50, 50))
+        self.assertEqual(RT.normalize_pool_ratio('60-40'), (60, 40))
+        self.assertEqual(RT.normalize_pool_ratio([80, 20]), (80, 20))
+        self.assertEqual(RT.normalize_pool_ratio({'primary_pct': 55}), (55, 45))
+        self.assertEqual(RT.normalize_pool_ratio(65), (65, 35))
+        for bad in ('0/100', '100/0', '96/4', '4/96', '60/50', 'abc', True):
+            with self.assertRaises(ValueError):
+                RT.normalize_pool_ratio(bad)
+
+        for p, s in ((50, 50), (60, 40), (70, 30), (80, 20), (90, 10), (55, 45)):
+            sched = RT.build_weighted_schedule(p, s)
+            self.assertGreater(len(sched), 0)
+            self.assertEqual(sched.count(0) * 100, len(sched) * p)
+            self.assertEqual(sched.count(1) * 100, len(sched) * s)
+            # First slot is primary
+            self.assertEqual(sched[0], 0)
+
+    def test_weighted_pool_honors_custom_50_50_and_60_40(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            RT.write_pool_ratio(home, 'openai-codex', (50, 50))
+            self.assertEqual(RT.read_pool_ratio(home, 'openai-codex'), (50, 50))
+
+            # Prime both accounts first (2 priming turns), then measure 20 turns
+            now = time.time()
+            p1, r1 = RT.select_weighted_pool_slot(home, 'openai-codex', ['A', 'B'], 'A', now=now)
+            p2, r2 = RT.select_weighted_pool_slot(home, 'openai-codex', ['A', 'B'], 'A', now=now + 1)
+            self.assertEqual((p1, p2), ('A', 'B'))
+            self.assertEqual((r1, r2), ('clock_prime', 'clock_prime'))
+
+            picks_50 = [
+                RT.select_weighted_pool_slot(home, 'openai-codex', ['A', 'B'], 'A', now=now + 10 + i)
+                for i in range(20)
+            ]
+            self.assertEqual([p for p, _ in picks_50].count('A'), 10)
+            self.assertEqual([p for p, _ in picks_50].count('B'), 10)
+            self.assertTrue(all(r == 'weighted_50_50' for _, r in picks_50))
+
+            # Switch to 60/40 and measure 100 turns
+            RT.write_pool_ratio(home, 'openai-codex', (60, 40))
+            picks_60 = [
+                RT.select_weighted_pool_slot(home, 'openai-codex', ['A', 'B'], 'A', now=now + 100 + i)
+                for i in range(100)
+            ]
+            self.assertEqual([p for p, _ in picks_60].count('A'), 60)
+            self.assertEqual([p for p, _ in picks_60].count('B'), 40)
+            self.assertTrue(all(r == 'weighted_60_40' for _, r in picks_60))
+
+            # 100% auto-failover when primary A is exhausted
+            fo, fo_reason = RT.select_weighted_pool_slot(home, 'openai-codex', ['B'], 'A', now=now + 300)
+            self.assertEqual(fo, 'B')
+            self.assertEqual(fo_reason, 'failover_sole')
+
+    def test_pool_ratio_http_endpoints(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            _seed_hermes_home(home)
+            ctrl = API.AccountController(home=home)
+            app = FastAPI()
+            app.include_router(API.create_router(ctrl))
+            client = TestClient(app)
+            headers = {'origin': 'http://testserver'}
+
+            r = client.post('/pool/ratio', json={'provider': 'openai-codex', 'ratio': '60/40'}, headers=headers)
+            self.assertEqual(r.status_code, 200, r.text)
+            body = r.json()
+            self.assertEqual(body['pool_config']['ratios']['openai-codex'], [60, 40])
+
+            st = client.get('/status').json()
+            self.assertEqual(st['plugin_version'], '5.0.0')
+            self.assertEqual(st['pool_ratio'], [60, 40])
+
+            # Mode update can also supply pool_ratio
+            r2 = client.post(
+                '/mode',
+                json={'mode': 'pool_ab', 'revision': st['revision'], 'pool_ratio': '50/50'},
+                headers=headers,
+            )
+            self.assertEqual(r2.status_code, 200, r2.text)
+            self.assertEqual(r2.json()['pool_ratio'], [50, 50])
+
+            # Invalid ratio rejected with 422
+            bad = client.post('/pool/ratio', json={'provider': 'openai-codex', 'primary_pct': 99}, headers=headers)
+            self.assertEqual(bad.status_code, 422)
+
+
+class UsageAnalyticsTests(unittest.TestCase):
+    def test_multi_source_windows_pricing_aliases_and_filters(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            hermes_home = root / '.hermes'
+            user_home = root / 'user'
+            hermes_home.mkdir()
+            user_home.mkdir()
+            _seed_hermes_home(hermes_home)
+            _seed_usage_sources(hermes_home, user_home)
+
+            # 90d includes all 3 sources + mystery unpriced model
+            s90 = UA.build_usage_summary(hermes_home, user_home=user_home, window='90d', tz='UTC')
+            self.assertEqual(s90['window'], '90d')
+            self.assertEqual(len(s90['buckets']), 90)
+            self.assertGreater(s90['totals']['cost_usd'], 0.0)
+            self.assertEqual(s90['totals']['usage_status'], 'partial')
+            self.assertIn('my-custom-mystery-model', s90['unpriced_models'])
+            self.assertIsNotNone(s90['totals']['cache_hit_rate'])
+            self.assertGreater(s90['totals']['cache_hit_rate'], 50.0)
+
+            # 24h returns 24 hourly buckets and excludes the 45-day-old mystery model
+            s24 = UA.build_usage_summary(hermes_home, user_home=user_home, window='24h', tz='Africa/Cairo')
+            self.assertEqual(len(s24['buckets']), 24)
+            self.assertEqual(s24['time_zone'], 'Africa/Cairo')
+            self.assertEqual(s24['unpriced_models'], [])
+            self.assertEqual(s24['totals']['usage_status'], 'complete')
+
+            # Source filter isolates Codex CLI
+            sc = UA.build_usage_summary(hermes_home, user_home=user_home, window='30d', tz='UTC', source_filter='codex')
+            self.assertEqual(sc['totals']['turns'], 1)
+
+            # Alias maps mystery model -> gpt-5.4, eliminating unpriced_models
+            UA.write_analytics_config(hermes_home, {'model_aliases': {'my-custom-mystery-model': 'gpt-5.4'}})
+            s90_aliased = UA.build_usage_summary(hermes_home, user_home=user_home, window='90d', tz='UTC')
+            self.assertEqual(s90_aliased['unpriced_models'], [])
+            self.assertEqual(s90_aliased['totals']['usage_status'], 'complete')
+
+            # Custom pricing override (accepts both *_per_m and short keys) changes USD total
+            UA.write_analytics_config(
+                hermes_home,
+                {
+                    'model_aliases': {},
+                    'custom_pricing': {
+                        'my-custom-mystery-model': {
+                            'input_per_m': 10.0,
+                            'cached_input_per_m': 1.0,
+                            'cache_write_per_m': 10.0,
+                            'output_per_m': 50.0,
+                        }
+                    },
+                },
+            )
+            s90_custom = UA.build_usage_summary(hermes_home, user_home=user_home, window='90d', tz='UTC')
+            self.assertEqual(s90_custom['unpriced_models'], [])
+            mystery_row = next(r for r in s90_custom['by_model'] if r['model'] == 'my-custom-mystery-model')
+            # 50k * $10/M ($0.50) + 10k * $50/M ($0.50) = $1.00
+            self.assertAlmostEqual(mystery_row['cost_usd'], 1.0, places=4)
+            self.assertEqual(mystery_row['pricing_source'], 'custom')
+
+            # Exclude filter removes claude-sonnet-4-5
+            UA.write_analytics_config(
+                hermes_home,
+                {'model_filter': {'mode': 'exclude', 'models': ['claude-sonnet-4-5']}},
+            )
+            s90_filtered = UA.build_usage_summary(hermes_home, user_home=user_home, window='90d', tz='UTC')
+            models = {r['model'] for r in s90_filtered['by_model']}
+            self.assertNotIn('claude-sonnet-4-5', models)
+
+    def test_analytics_http_and_cli_integration(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            hermes_home = root / '.hermes'
+            user_home = root / 'user'
+            hermes_home.mkdir()
+            user_home.mkdir()
+            _seed_hermes_home(hermes_home)
+            _seed_usage_sources(hermes_home, user_home)
+
+            ctrl = API.AccountController(home=hermes_home)
+            ctrl.agy.live_home = user_home
+            app = FastAPI()
+            app.include_router(API.create_router(ctrl))
+            client = TestClient(app)
+            headers = {'origin': 'http://testserver'}
+
+            r_sum = client.get('/analytics/summary?window=90d&tz=UTC')
+            self.assertEqual(r_sum.status_code, 200, r_sum.text)
+            self.assertEqual(r_sum.json()['window'], '90d')
+            self.assertGreater(r_sum.json()['totals']['total_tokens'], 0)
+
+            r_cfg = client.post(
+                '/analytics/config',
+                json={'retention_days': 180, 'model_aliases': {'my-custom-mystery-model': 'gpt-5.4'}},
+                headers=headers,
+            )
+            self.assertEqual(r_cfg.status_code, 200, r_cfg.text)
+            self.assertEqual(r_cfg.json()['config']['retention_days'], 180)
+
+            r_inv = client.get('/inventory?window=30d&tz=UTC')
+            self.assertEqual(r_inv.status_code, 200, r_inv.text)
+            self.assertIn('providers', r_inv.json())
+            self.assertIn('analytics', r_inv.json())
+
+            # Subprocess CLI verification (inventory + pool-ratio + analytics)
+            cmd_base = [
+                sys.executable,
+                str(CLI_PATH),
+                '--hermes-home', str(hermes_home),
+                '--user-home', str(user_home),
+                '--plugin-dir', str(ROOT),
+                '--json',
+            ]
+            res_ratio = subprocess.run(
+                cmd_base + ['pool-ratio', '--provider', 'openai-codex', '--set', '80/20'],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            ratio_doc = json.loads(res_ratio.stdout)
+            self.assertEqual(ratio_doc['ratios']['openai-codex'], [80, 20])
+
+            res_inv = subprocess.run(
+                cmd_base + ['inventory', '--window', '90d', '--tz', 'UTC'],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            inv_doc = json.loads(res_inv.stdout)
+            self.assertEqual(inv_doc['plugin_version'], '5.0.0')
+            self.assertEqual(inv_doc['analytics']['unpriced_models'], [])
+            self.assertEqual(inv_doc['pool_config']['ratios']['openai-codex'], [80, 20])
+
+
+if __name__ == '__main__':
+    unittest.main()

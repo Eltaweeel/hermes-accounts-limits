@@ -1,10 +1,10 @@
-# Accounts & Limits — Windows Install (v4.2.0)
+# Accounts & Limits — Windows Install (v5.0.0)
 
-## What's new in 4.2.0
-- **Portable backend & Windows compatibility:** Cross-platform file locking (`msvcrt` on Windows, `fcntl` on POSIX), portable `config.yaml` updates, and platform-aware Antigravity worker detection (`/proc` unavailable on Windows disables live Antigravity token swaps safely instead of failing).
-- **Native Radix composer menu:** Portaled `DropdownMenu` opens cleanly above the composer pill with automatic viewport edge collision handling, vertical scroll cap (`--radix-dropdown-menu-content-available-height`), and crisp light/dark theme styling.
-- **Honest remote-gateway UX:** Connects cleanly across multiple gateways and profiles; if a remote gateway does not have the backend plugin installed (HTTP 404), the UI stops polling, hides the composer picker, and displays an explicit install notice.
-- **N-account Codex & one-click recovery:** Supports 1, 2, or N Codex accounts, stable row-ID per-chat pinning, and one-click recovery (`POST /recover`) if an interrupted routing write leaves a pending marker.
+## What's new in 5.0.0
+- **90-day Cost, Token & Cache Analytics:** New `Cost & Tokens (90d)` tab scanning Hermes Agent (`state.db` across profiles), Codex CLI, Claude Code, OpenCode, Pi Agent, Grok Build, and Antigravity — with `24h`/`7d`/`30d`/`90d` windows, hourly/daily bar charts, prompt cache hit rates, API-equivalent USD cost estimation, custom model pricing overrides, `Map to` aliases, and configurable local cache retention.
+- **User-configurable weighted pooling:** Choose `50/50`, `60/40`, `70/30`, `80/20`, `90/10`, or any custom `5–95%` primary/secondary split per provider directly from the UI or CLI while keeping 5-hour clock priming and 100% auto-failover.
+- **Bundled companion skill:** `Install-Windows.ps1` automatically installs the `accounts-limits` skill + CLI into `$HermesHome\skills\accounts-limits` when present in the package.
+- **All v4.2.0 reliability features preserved:** Portable `msvcrt` file locking, native Radix light/dark composer picker, honest remote-gateway 404 handling, N-account Codex routing, and one-click recovery (`POST /recover`).
 
 ## Install on Windows
 Extract the ZIP, open PowerShell in the extracted folder, and run:

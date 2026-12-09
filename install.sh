@@ -59,6 +59,17 @@ cp "$SCRIPT_DIR/plugin.yaml" "$DESKTOP_DIR/plugin.yaml"
 cp "$SCRIPT_DIR/desktop/plugin.js" "$DESKTOP_DIR/plugin.js"
 echo "Installed Accounts & Limits Desktop UI to $DESKTOP_DIR"
 
+if [[ -f "$SCRIPT_DIR/skills/accounts-limits/SKILL.md" ]]; then
+  SKILL_DIR="$HERMES_HOME/skills/accounts-limits"
+  mkdir -p "$SKILL_DIR/scripts"
+  cp "$SCRIPT_DIR/skills/accounts-limits/SKILL.md" "$SKILL_DIR/SKILL.md"
+  if [[ -f "$SCRIPT_DIR/skills/accounts-limits/scripts/accounts_usage_cli.py" ]]; then
+    cp "$SCRIPT_DIR/skills/accounts-limits/scripts/accounts_usage_cli.py" "$SKILL_DIR/scripts/accounts_usage_cli.py"
+    chmod +x "$SKILL_DIR/scripts/accounts_usage_cli.py"
+  fi
+  echo "Installed Accounts & Limits companion skill to $SKILL_DIR"
+fi
+
 if [[ "$FULL_INSTALLED" -eq 1 && "$SKIP_ENABLE" -eq 0 ]]; then
   if command -v hermes >/dev/null 2>&1; then
     if HERMES_HOME="$HERMES_HOME" hermes plugins enable accounts-limits >/dev/null 2>&1; then
