@@ -1,0 +1,10 @@
+name: accounts-limits
+version: 5.0.0
+manifest_version: 2
+description: Multi-provider account inventory, live subscription limits, configurable weighted pool ratios, and 90-day cost & token analytics for Hermes Desktop
+license: MIT
+requires_hermes: ">=0.22.2"
+provides_tools: []
+provides_hooks: []
+provides_middleware: []
+requires_env: []

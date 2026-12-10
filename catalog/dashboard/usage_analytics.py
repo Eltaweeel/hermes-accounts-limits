@@ -1,0 +1,1448 @@
+"""T3 Code-inspired 90-day cost, token, cache & multi-source usage analytics for Accounts & Limits.
+
+Design goals:
+- Auto-discovers local AI subscription/agent usage across the machine (Hermes Agent profiles,
+  OpenAI Codex CLI, Claude Code, OpenCode, Pi, Grok, Antigravity) with zero hardcoded usernames
+  or personal paths. Honors standard env overrides (HERMES_HOME, CODEX_HOME, CLAUDE_CONFIG_DIR,
+  OPENCODE_DATA_DIR, XDG_DATA_HOME, PI_CODING_AGENT_DIR, GROK_HOME, ANTIGRAVITY_DATA_DIR).
+- 92-day local retention cache (configurable: 92 / 180 / 365 / 'unlimited') stored in
+  $HERMES_HOME/account-controls/usage-history-cache.json so Claude Code's 30-day pruning or
+  rotated CLI transcripts never erase 90-day analytics.
+- Incremental mtime+size file index so warm reads return in milliseconds.
+- Accurate token accounting with no double-counting:
+  * Codex JSONL: monotonic deltas on total_token_usage (input_tokens includes cached_input_tokens).
+  * Claude Code JSONL: deduplicated by message.id / requestId (keeps final streaming chunk).
+  * Hermes state.db: reads session_model_usage + legacy sessions fallback (numeric columns only).
+- API-equivalent USD cost estimation with per-model custom pricing, alias mapping ('Map to'),
+  and include/exclude model filtering.
+- DST-safe IANA timezone bucketing (24h hourly, 7d / 30d / 90d daily).
+- Never reads or returns secrets, prompts, or message content.
+"""
+from __future__ import annotations
+
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import time
+from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+import contextlib
+import tempfile
+
+
+class _CatalogRuntimeShim:
+    """Minimal self-contained IO helpers for catalog edition (zero core overrides)."""
+
+    @staticmethod
+    def default_hermes_home() -> Path:
+        try:
+            from hermes_constants import get_hermes_home
+            return Path(get_hermes_home())
+        except Exception:
+            env_home = os.environ.get('HERMES_HOME', '').strip()
+            return Path(env_home) if env_home else (Path.home() / '.hermes')
+
+    @classmethod
+    def controls_dir(cls, home: Path | str | None = None) -> Path:
+        base = Path(home) if home is not None else cls.default_hermes_home()
+        return base / 'account-controls'
+
+    @staticmethod
+    def now_iso() -> str:
+        return datetime.now(timezone.utc).isoformat()
+
+    @staticmethod
+    def _read_json_unlocked(path: Path, default: Any) -> Any:
+        if not path.is_file():
+            return default
+        try:
+            return json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return default
+
+    @staticmethod
+    def _write_json_atomic(path: Path, payload: Any) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=f'.{path.name}.', suffix='.tmp', dir=str(path.parent))
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+                json.dump(payload, fh, indent=2, sort_keys=True)
+                fh.write('\n')
+            os.replace(tmp, path)
+        finally:
+            if os.path.exists(tmp):
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+
+    @staticmethod
+    @contextlib.contextmanager
+    def portable_file_lock(path: Path, timeout: float = 5.0):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = path.with_name(f'{path.name}.lock')
+        fh = open(lock_path, 'a+', encoding='utf-8')
+        deadline = time.monotonic() + max(0.1, float(timeout))
+        locked = False
+        try:
+            while True:
+                try:
+                    if os.name == 'nt':
+                        import msvcrt
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.05)
+            yield
+        finally:
+            if locked:
+                try:
+                    if os.name == 'nt':
+                        import msvcrt
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            fh.close()
+
+
+_rt = _CatalogRuntimeShim()
+
+ANALYTICS_CONTRACT_VERSION: int = 1
+DEFAULT_RETENTION_DAYS: int = 92
+VALID_WINDOWS: tuple[str, ...] = ('24h', '7d', '30d', '90d')
+VALID_RETENTION_PRESETS: tuple[int | str, ...] = (92, 180, 365, 'unlimited')
+
+# All supported machine-local usage sources (order controls display order).
+SOURCE_META: dict[str, dict[str, str]] = {
+    'hermes': {'label': 'Hermes Agent', 'kind': 'runtime'},
+    'codex': {'label': 'Codex CLI', 'kind': 'cli'},
+    'claude': {'label': 'Claude Code', 'kind': 'cli'},
+    'opencode': {'label': 'OpenCode', 'kind': 'cli'},
+    'pi': {'label': 'Pi Agent', 'kind': 'cli'},
+    'grok': {'label': 'Grok Build', 'kind': 'cli'},
+    'antigravity': {'label': 'Antigravity', 'kind': 'cli'},
+}
+ALL_SOURCE_KEYS: tuple[str, ...] = tuple(SOURCE_META.keys())
+
+# Default API-equivalent USD per 1M tokens: (input, cached_input, cache_write, output).
+# Used to show API-equivalent value even on flat-rate subscriptions.
+DEFAULT_MODEL_PRICING: list[tuple[str, tuple[float, float, float, float]]] = [
+    # OpenAI / Codex families
+    ('gpt-6', (2.50, 0.25, 2.50, 15.00)),
+    ('gpt-5.4-mini', (0.75, 0.075, 0.75, 4.50)),
+    ('gpt-5.4-nano', (0.20, 0.02, 0.20, 1.25)),
+    ('gpt-5.4-pro', (15.00, 1.50, 15.00, 120.00)),
+    ('gpt-5.4', (2.50, 0.25, 2.50, 15.00)),
+    ('gpt-5.3', (2.00, 0.20, 2.00, 12.00)),
+    ('gpt-5.2', (1.75, 0.175, 1.75, 14.00)),
+    ('gpt-5.1', (1.25, 0.125, 1.25, 10.00)),
+    ('gpt-5-mini', (0.25, 0.025, 0.25, 2.00)),
+    ('gpt-5-nano', (0.05, 0.005, 0.05, 0.40)),
+    ('gpt-5', (1.25, 0.125, 1.25, 10.00)),
+    ('codex-mini', (1.50, 0.375, 1.50, 6.00)),
+    ('o4-mini', (1.10, 0.275, 1.10, 4.40)),
+    ('o3-pro', (20.00, 5.00, 20.00, 80.00)),
+    ('o3-mini', (1.10, 0.55, 1.10, 4.40)),
+    ('o3', (2.00, 0.50, 2.00, 8.00)),
+    ('gpt-4.1-mini', (0.40, 0.10, 0.40, 1.60)),
+    ('gpt-4.1-nano', (0.10, 0.025, 0.10, 0.40)),
+    ('gpt-4.1', (2.00, 0.50, 2.00, 8.00)),
+    ('gpt-4o-mini', (0.15, 0.075, 0.15, 0.60)),
+    ('gpt-4o', (2.50, 1.25, 2.50, 10.00)),
+    # Anthropic / Claude families
+    ('claude-opus-5', (5.00, 0.50, 6.25, 25.00)),
+    ('claude-fable', (5.00, 0.50, 6.25, 25.00)),
+    ('claude-opus-4-6', (5.00, 0.50, 6.25, 25.00)),
+    ('claude-opus-4-5', (5.00, 0.50, 6.25, 25.00)),
+    ('claude-opus-4', (15.00, 1.50, 18.75, 75.00)),
+    ('claude-sonnet-5', (3.00, 0.30, 3.75, 15.00)),
+    ('claude-sonnet-4', (3.00, 0.30, 3.75, 15.00)),
+    ('claude-3-7-sonnet', (3.00, 0.30, 3.75, 15.00)),
+    ('claude-3-5-sonnet', (3.00, 0.30, 3.75, 15.00)),
+    ('claude-haiku-4', (1.00, 0.10, 1.25, 5.00)),
+    ('claude-3-5-haiku', (0.80, 0.08, 1.00, 4.00)),
+    # Google / Gemini / Antigravity families
+    ('gemini-4-neon', (1.25, 0.125, 1.25, 10.00)),
+    ('gemini-4', (1.25, 0.125, 1.25, 10.00)),
+    ('gemini-3-flash', (0.30, 0.03, 0.30, 2.50)),
+    ('gemini-3', (1.25, 0.125, 1.25, 10.00)),
+    ('gemini-2.5-flash', (0.30, 0.075, 0.30, 2.50)),
+    ('gemini-2.5-pro', (1.25, 0.3125, 1.25, 10.00)),
+    ('gemini-2.0-flash', (0.10, 0.025, 0.10, 0.40)),
+    ('gemini-pro', (1.25, 0.125, 1.25, 10.00)),
+    ('gemini-flash', (0.30, 0.03, 0.30, 2.50)),
+    # Other common model families
+    ('grok-4', (3.00, 0.75, 3.00, 15.00)),
+    ('grok-3-mini', (0.30, 0.075, 0.30, 0.50)),
+    ('grok-3', (3.00, 0.75, 3.00, 15.00)),
+    ('deepseek-r1', (0.55, 0.14, 0.55, 2.19)),
+    ('deepseek-chat', (0.27, 0.07, 0.27, 1.10)),
+    ('deepseek', (0.27, 0.07, 0.27, 1.10)),
+    ('kimi', (0.60, 0.15, 0.60, 2.50)),
+    ('qwen', (0.40, 0.10, 0.40, 1.20)),
+    ('glm', (0.50, 0.125, 0.50, 2.00)),
+]
+
+_CONTEXT_SUFFIX_RE = re.compile(r'\[[^\]]+\]$')
+_DATE_SUFFIX_RE = re.compile(r'-20\d{6}$')
+
+
+def analytics_config_path(home: Path | str | None = None) -> Path:
+    return _rt.controls_dir(home) / 'analytics-config.json'
+
+
+def usage_cache_path(home: Path | str | None = None) -> Path:
+    return _rt.controls_dir(home) / 'usage-history-cache.json'
+
+
+def default_analytics_config() -> dict[str, Any]:
+    return {
+        'enabled_sources': {k: True for k in SOURCE_META},
+        'retention_days': DEFAULT_RETENTION_DAYS,
+        'custom_pricing': {},
+        'model_aliases': {},
+        'model_filter': {'mode': 'all', 'models': []},
+    }
+
+
+def normalize_analytics_config(raw: Any) -> dict[str, Any]:
+    base = default_analytics_config()
+    if not isinstance(raw, dict):
+        return base
+
+    # enabled_sources
+    src_in = raw.get('enabled_sources')
+    if isinstance(src_in, dict):
+        for k in SOURCE_META:
+            if k in src_in:
+                base['enabled_sources'][k] = bool(src_in[k])
+
+    # retention_days
+    ret = raw.get('retention_days', DEFAULT_RETENTION_DAYS)
+    if isinstance(ret, str) and ret.strip().lower() == 'unlimited':
+        base['retention_days'] = 'unlimited'
+    elif not isinstance(ret, bool):
+        try:
+            val = int(ret)
+            if val >= 7:
+                base['retention_days'] = min(val, 3650)
+        except (TypeError, ValueError):
+            pass
+
+    # custom_pricing: {model_name: {input_per_m, cached_input_per_m, cache_write_per_m, output_per_m}}
+    cp_in = raw.get('custom_pricing')
+    if isinstance(cp_in, dict):
+        clean_cp: dict[str, dict[str, float]] = {}
+        for model_key, rates in cp_in.items():
+            if not isinstance(model_key, str) or not model_key.strip() or not isinstance(rates, dict):
+                continue
+            mk = model_key.strip()[:120]
+            entry: dict[str, float] = {}
+            alias_fields = {
+                'input_per_m': ('input_per_m', 'input'),
+                'cached_input_per_m': ('cached_input_per_m', 'cached_input'),
+                'cache_write_per_m': ('cache_write_per_m', 'cache_write'),
+                'output_per_m': ('output_per_m', 'output'),
+            }
+            for field, candidates in alias_fields.items():
+                val = None
+                for cand in candidates:
+                    if cand in rates and rates.get(cand) is not None:
+                        val = rates.get(cand)
+                        break
+                if val is not None and not isinstance(val, bool):
+                    try:
+                        fval = float(val)
+                        if fval >= 0.0 and fval <= 10000.0:
+                            entry[field] = round(fval, 6)
+                    except (TypeError, ValueError):
+                        pass
+            if entry:
+                entry.setdefault('input_per_m', 0.0)
+                entry.setdefault('cached_input_per_m', round(entry['input_per_m'] * 0.1, 6))
+                entry.setdefault('cache_write_per_m', entry['input_per_m'])
+                entry.setdefault('output_per_m', 0.0)
+                clean_cp[mk] = entry
+        base['custom_pricing'] = clean_cp
+
+    # model_aliases: {raw_model: canonical_model}
+    ma_in = raw.get('model_aliases')
+    if isinstance(ma_in, dict):
+        clean_ma: dict[str, str] = {}
+        for src_m, dst_m in ma_in.items():
+            if isinstance(src_m, str) and isinstance(dst_m, str) and src_m.strip() and dst_m.strip():
+                clean_ma[src_m.strip()[:120]] = dst_m.strip()[:120]
+        base['model_aliases'] = clean_ma
+
+    # model_filter: {mode: 'all'|'include'|'exclude', models: [...]}
+    mf_in = raw.get('model_filter')
+    if isinstance(mf_in, dict):
+        mode = str(mf_in.get('mode') or 'all').strip().lower()
+        if mode not in ('all', 'include', 'exclude'):
+            mode = 'all'
+        models_raw = mf_in.get('models')
+        models: list[str] = []
+        if isinstance(models_raw, list):
+            for m in models_raw:
+                if isinstance(m, str) and m.strip() and m.strip() not in models:
+                    models.append(m.strip()[:120])
+        base['model_filter'] = {'mode': mode, 'models': models}
+
+    return base
+
+
+def read_analytics_config(home: Path | str | None = None) -> dict[str, Any]:
+    doc = _rt._read_json_unlocked(analytics_config_path(home), {})
+    return normalize_analytics_config(doc)
+
+
+def write_analytics_config(home: Path | str | None, patch_doc: dict[str, Any]) -> dict[str, Any]:
+    path = analytics_config_path(home)
+    with _rt.portable_file_lock(path, timeout=5.0):
+        cur = normalize_analytics_config(_rt._read_json_unlocked(path, {}))
+        if isinstance(patch_doc, dict):
+            for key in ('enabled_sources', 'retention_days', 'custom_pricing', 'model_aliases', 'model_filter'):
+                if key in patch_doc:
+                    if key == 'enabled_sources' and isinstance(patch_doc[key], dict):
+                        merged = dict(cur['enabled_sources'])
+                        merged.update(patch_doc[key])
+                        cur['enabled_sources'] = merged
+                    else:
+                        cur[key] = patch_doc[key]
+        cleaned = normalize_analytics_config(cur)
+        cleaned['updated_at'] = _rt.now_iso()
+        _rt._write_json_atomic(path, cleaned)
+    return normalize_analytics_config(cleaned)
+
+
+def normalize_model_name(raw_model: str | None) -> str:
+    if not isinstance(raw_model, str):
+        return 'unknown'
+    val = raw_model.strip()
+    if not val:
+        return 'unknown'
+    # Strip provider prefixes like openai/ or anthropic/ for clean grouping
+    if '/' in val:
+        val = val.split('/', 1)[1].strip() or val
+    val = _CONTEXT_SUFFIX_RE.sub('', val).strip()
+    return val or 'unknown'
+
+
+def lookup_model_pricing(
+    model_name: str,
+    custom_pricing: dict[str, dict[str, float]] | None = None,
+) -> tuple[tuple[float, float, float, float] | None, str]:
+    """Return ((input, cached_input, cache_write, output) USD/1M, pricing_source)."""
+    clean = normalize_model_name(model_name)
+    low = clean.lower()
+    low_nodate = _DATE_SUFFIX_RE.sub('', low)
+    if custom_pricing:
+        for candidate in (model_name, clean, low, low_nodate):
+            rates = custom_pricing.get(candidate)
+            if isinstance(rates, dict):
+                return (
+                    (
+                        float(rates.get('input_per_m', 0.0)),
+                        float(rates.get('cached_input_per_m', 0.0)),
+                        float(rates.get('cache_write_per_m', 0.0)),
+                        float(rates.get('output_per_m', 0.0)),
+                    ),
+                    'custom',
+                )
+        for key, rates in custom_pricing.items():
+            if isinstance(rates, dict) and key.lower() == low:
+                return (
+                    (
+                        float(rates.get('input_per_m', 0.0)),
+                        float(rates.get('cached_input_per_m', 0.0)),
+                        float(rates.get('cache_write_per_m', 0.0)),
+                        float(rates.get('output_per_m', 0.0)),
+                    ),
+                    'custom',
+                )
+
+    for prefix, tuple_rates in DEFAULT_MODEL_PRICING:
+        if low == prefix or low.startswith(prefix) or low_nodate.startswith(prefix):
+            return tuple_rates, 'default'
+    return None, 'unpriced'
+
+
+def compute_cost_usd(
+    model_name: str,
+    *,
+    input_tokens: int,
+    cached_input_tokens: int,
+    cache_creation_tokens: int,
+    output_tokens: int,
+    custom_pricing: dict[str, dict[str, float]] | None = None,
+    recorded_cost_usd: float | None = None,
+) -> tuple[float, str]:
+    rates, pricing_source = lookup_model_pricing(model_name, custom_pricing)
+    if pricing_source == 'custom' and rates is not None:
+        cost = (
+            (input_tokens * rates[0])
+            + (cached_input_tokens * rates[1])
+            + (cache_creation_tokens * rates[2])
+            + (output_tokens * rates[3])
+        ) / 1_000_000.0
+        return cost, 'custom'
+    if recorded_cost_usd is not None and recorded_cost_usd > 0.0:
+        return float(recorded_cost_usd), 'recorded'
+    if rates is not None:
+        cost = (
+            (input_tokens * rates[0])
+            + (cached_input_tokens * rates[1])
+            + (cache_creation_tokens * rates[2])
+            + (output_tokens * rates[3])
+        ) / 1_000_000.0
+        return cost, pricing_source
+    return 0.0, 'unpriced'
+
+
+def _parse_ts(raw: Any) -> float | None:
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        val = float(raw)
+        if val > 1e12:  # milliseconds
+            val /= 1000.0
+        if val > 946684800.0:  # after 2000-01-01
+            return val
+        return None
+    if isinstance(raw, str) and raw.strip():
+        s = raw.strip()
+        if s.endswith('Z'):
+            s = s[:-1] + '+00:00'
+        try:
+            return datetime.fromisoformat(s).timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def _resolve_tz(tz_name: str | None) -> tuple[Any, str]:
+    if isinstance(tz_name, str) and tz_name.strip():
+        name = tz_name.strip()
+        if name.upper() == 'UTC':
+            return timezone.utc, 'UTC'
+        try:
+            return ZoneInfo(name), name
+        except ZoneInfoNotFoundError:
+            pass
+    env_tz = (os.environ.get('TZ') or '').strip()
+    if env_tz:
+        try:
+            return ZoneInfo(env_tz), env_tz
+        except ZoneInfoNotFoundError:
+            pass
+    local_tz = datetime.now().astimezone().tzinfo or timezone.utc
+    label = getattr(local_tz, 'key', None) or str(local_tz) or 'UTC'
+    return local_tz, label
+
+
+def _empty_stats() -> dict[str, Any]:
+    return {
+        'input_tokens': 0,
+        'cached_input_tokens': 0,
+        'cache_creation_tokens': 0,
+        'output_tokens': 0,
+        'reasoning_tokens': 0,
+        'recorded_cost_usd': 0.0,
+        'turns': 0,
+    }
+
+
+def _add_stats(dst: dict[str, Any], delta: dict[str, Any]) -> None:
+    dst['input_tokens'] += int(delta.get('input_tokens', 0) or 0)
+    dst['cached_input_tokens'] += int(delta.get('cached_input_tokens', 0) or 0)
+    dst['cache_creation_tokens'] += int(delta.get('cache_creation_tokens', 0) or 0)
+    dst['output_tokens'] += int(delta.get('output_tokens', 0) or 0)
+    dst['reasoning_tokens'] += int(delta.get('reasoning_tokens', 0) or 0)
+    dst['recorded_cost_usd'] += float(delta.get('recorded_cost_usd', 0.0) or 0.0)
+    dst['turns'] += int(delta.get('turns', 0) or 0)
+
+
+def _hour_key_utc(ts: float) -> str:
+    dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+    return dt.strftime('%Y-%m-%dT%H')
+
+
+# ---------------------------------------------------------------------------
+# Source directory discovery (cross-platform, honors env overrides)
+# ---------------------------------------------------------------------------
+
+def discover_source_locations(
+    hermes_home: Path | str | None = None,
+    user_home: Path | str | None = None,
+) -> dict[str, dict[str, Any]]:
+    h_home = Path(hermes_home) if hermes_home is not None else _rt.default_hermes_home()
+    u_home = Path(user_home) if user_home is not None else Path.home()
+
+    # 1. Hermes Agent DBs (active home + sibling/child profiles under root .hermes)
+    hermes_dbs: list[Path] = []
+    seen_dbs: set[str] = set()
+
+    def _add_db(p: Path) -> None:
+        if p.is_file():
+            rp = str(p.resolve())
+            if rp not in seen_dbs:
+                seen_dbs.add(rp)
+                hermes_dbs.append(p)
+
+    _add_db(h_home / 'state.db')
+    profiles_dir = h_home / 'profiles'
+    if profiles_dir.is_dir():
+        for sub in sorted(profiles_dir.iterdir()):
+            if sub.is_dir():
+                _add_db(sub / 'state.db')
+    # If h_home itself is inside <root>/profiles/<name>, also include root state.db only if same owner dir
+    if h_home.parent.name == 'profiles':
+        _add_db(h_home.parent.parent / 'state.db')
+
+    # 2. Codex CLI
+    codex_env = os.environ.get('CODEX_HOME', '').strip()
+    codex_root = Path(codex_env).expanduser() if codex_env else (u_home / '.codex')
+    codex_dirs: list[Path] = []
+    for sub in ('sessions', 'archived_sessions'):
+        d = codex_root / sub
+        if d.is_dir():
+            codex_dirs.append(d)
+    # Also check saved CLI slot homes if they hold sessions
+    slots_dir = _rt.controls_dir(h_home) / 'codex-cli-slots'
+    if slots_dir.is_dir():
+        for slot in sorted(slots_dir.iterdir()):
+            for sub in ('sessions', 'archived_sessions'):
+                d = slot / sub
+                if d.is_dir():
+                    codex_dirs.append(d)
+
+    # 3. Claude Code
+    claude_env = os.environ.get('CLAUDE_CONFIG_DIR', '').strip()
+    claude_root = Path(claude_env).expanduser() if claude_env else (u_home / '.claude')
+    claude_projects = claude_root / 'projects'
+
+    # 4. OpenCode
+    oc_env = os.environ.get('OPENCODE_DATA_DIR', '').strip()
+    xdg_data = os.environ.get('XDG_DATA_HOME', '').strip()
+    oc_root = Path(oc_env).expanduser() if oc_env else (Path(xdg_data).expanduser() / 'opencode' if xdg_data else u_home / '.local' / 'share' / 'opencode')
+
+    # 5. Pi Agent
+    pi_env = os.environ.get('PI_CODING_AGENT_DIR', '').strip()
+    pi_root = Path(pi_env).expanduser() if pi_env else (u_home / '.pi' / 'agent')
+
+    # 6. Grok Build
+    grok_env = os.environ.get('GROK_HOME', '').strip()
+    grok_root = Path(grok_env).expanduser() if grok_env else (u_home / '.grok')
+
+    # 7. Antigravity CLI
+    agy_env = os.environ.get('ANTIGRAVITY_DATA_DIR', '').strip()
+    agy_root = Path(agy_env).expanduser() if agy_env else (u_home / '.gemini' / 'antigravity-cli')
+
+    return {
+        'hermes': {
+            'installed': bool(hermes_dbs) or h_home.is_dir(),
+            'paths': [str(p) for p in hermes_dbs],
+            'dbs': hermes_dbs,
+        },
+        'codex': {
+            'installed': codex_root.is_dir(),
+            'paths': [str(d) for d in codex_dirs] if codex_dirs else ([str(codex_root)] if codex_root.is_dir() else []),
+            'dirs': codex_dirs,
+        },
+        'claude': {
+            'installed': claude_root.is_dir(),
+            'paths': [str(claude_projects)] if claude_projects.is_dir() else ([str(claude_root)] if claude_root.is_dir() else []),
+            'dirs': [claude_projects] if claude_projects.is_dir() else [],
+        },
+        'opencode': {
+            'installed': oc_root.is_dir(),
+            'paths': [str(oc_root)] if oc_root.is_dir() else [],
+            'root': oc_root,
+        },
+        'pi': {
+            'installed': pi_root.is_dir(),
+            'paths': [str(pi_root)] if pi_root.is_dir() else [],
+            'root': pi_root,
+        },
+        'grok': {
+            'installed': grok_root.is_dir(),
+            'paths': [str(grok_root)] if grok_root.is_dir() else [],
+            'root': grok_root,
+        },
+        'antigravity': {
+            'installed': agy_root.is_dir(),
+            'paths': [str(agy_root)] if agy_root.is_dir() else [],
+            'root': agy_root,
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Per-source parsers -> hourly UTC buckets: {hour_utc: {model: stats}}
+# ---------------------------------------------------------------------------
+
+def _parse_hermes_db(db_path: Path) -> dict[str, dict[str, dict[str, Any]]]:
+    """Read numeric usage counters from Hermes state.db (never reads message text)."""
+    hourly: dict[str, dict[str, dict[str, Any]]] = defaultdict(lambda: defaultdict(_empty_stats))
+    uri = f'file:{db_path}?mode=ro'
+    con = sqlite3.connect(uri, uri=True, timeout=2.0)
+    try:
+        cur = con.cursor()
+        tables = {row[0] for row in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        covered_sessions: set[str] = set()
+        if 'session_model_usage' in tables:
+            cols = {row[1] for row in cur.execute('PRAGMA table_info(session_model_usage)').fetchall()}
+            has_first_seen = 'first_seen' in cols
+            has_last_seen = 'last_seen' in cols
+            has_recorded_at = 'recorded_at' in cols
+            has_cache_read = 'cache_read_tokens' in cols
+            has_cache_write = 'cache_write_tokens' in cols
+            has_reasoning = 'reasoning_tokens' in cols
+            has_cost = 'estimated_cost_usd' in cols
+            has_calls = 'call_count' in cols
+            first_col = 'first_seen' if has_first_seen else ('recorded_at' if has_recorded_at else 'NULL')
+            last_col = 'last_seen' if has_last_seen else ('recorded_at' if has_recorded_at else first_col)
+            q = (
+                f'SELECT session_id, model, {first_col}, {last_col}, input_tokens, output_tokens, '
+                + ('cache_read_tokens' if has_cache_read else '0') + ', '
+                + ('cache_write_tokens' if has_cache_write else '0') + ', '
+                + ('reasoning_tokens' if has_reasoning else '0') + ', '
+                + ('estimated_cost_usd' if has_cost else '0.0') + ', '
+                + ('call_count' if has_calls else '1')
+                + ' FROM session_model_usage'
+            )
+            for row in cur.execute(q).fetchall():
+                sid, model, first_s, last_s, inp, out, cr, cw, reas, cost, calls = row
+                ts = _parse_ts(last_s) or _parse_ts(first_s)
+                if ts is None:
+                    continue
+                inp_i = max(0, int(inp or 0))
+                out_i = max(0, int(out or 0))
+                cr_i = max(0, int(cr or 0))
+                cw_i = max(0, int(cw or 0))
+                reas_i = max(0, int(reas or 0))
+                if inp_i == 0 and out_i == 0 and cr_i == 0 and cw_i == 0:
+                    continue
+                if sid:
+                    covered_sessions.add(str(sid))
+                hk = _hour_key_utc(ts)
+                mk = normalize_model_name(str(model or 'unknown'))
+                _add_stats(hourly[hk][mk], {
+                    'input_tokens': inp_i,
+                    'cached_input_tokens': cr_i,
+                    'cache_creation_tokens': cw_i,
+                    'output_tokens': out_i,
+                    'reasoning_tokens': reas_i,
+                    'recorded_cost_usd': max(0.0, float(cost or 0.0)),
+                    'turns': max(1, int(calls or 1)),
+                })
+        if 'sessions' in tables:
+            cols = {row[1] for row in cur.execute('PRAGMA table_info(sessions)').fetchall()}
+            if {'id', 'model', 'started_at', 'input_tokens', 'output_tokens'}.issubset(cols):
+                has_cr = 'cache_read_tokens' in cols
+                has_cw = 'cache_write_tokens' in cols
+                has_reas = 'reasoning_tokens' in cols
+                has_cost = 'estimated_cost_usd' in cols
+                has_ended = 'ended_at' in cols
+                q = (
+                    'SELECT id, model, started_at, '
+                    + ('ended_at' if has_ended else 'started_at') + ', '
+                    + 'input_tokens, output_tokens, '
+                    + ('cache_read_tokens' if has_cr else '0') + ', '
+                    + ('cache_write_tokens' if has_cw else '0') + ', '
+                    + ('reasoning_tokens' if has_reas else '0') + ', '
+                    + ('estimated_cost_usd' if has_cost else '0.0')
+                    + ' FROM sessions WHERE (input_tokens > 0 OR output_tokens > 0)'
+                )
+                for row in cur.execute(q).fetchall():
+                    sid, model, started_s, ended_s, inp, out, cr, cw, reas, cost = row
+                    if sid and str(sid) in covered_sessions:
+                        continue
+                    ts = _parse_ts(ended_s) or _parse_ts(started_s)
+                    if ts is None:
+                        continue
+                    inp_i = max(0, int(inp or 0))
+                    out_i = max(0, int(out or 0))
+                    cr_i = max(0, int(cr or 0))
+                    cw_i = max(0, int(cw or 0))
+                    reas_i = max(0, int(reas or 0))
+                    hk = _hour_key_utc(ts)
+                    mk = normalize_model_name(str(model or 'unknown'))
+                    _add_stats(hourly[hk][mk], {
+                        'input_tokens': inp_i,
+                        'cached_input_tokens': cr_i,
+                        'cache_creation_tokens': cw_i,
+                        'output_tokens': out_i,
+                        'reasoning_tokens': reas_i,
+                        'recorded_cost_usd': max(0.0, float(cost or 0.0)),
+                        'turns': 1,
+                    })
+    finally:
+        con.close()
+    return {hk: dict(models) for hk, models in hourly.items()}
+
+
+def _parse_codex_jsonl(path: Path) -> dict[str, dict[str, dict[str, Any]]]:
+    """Parse one Codex rollout JSONL file using monotonic total_token_usage deltas."""
+    hourly: dict[str, dict[str, dict[str, Any]]] = defaultdict(lambda: defaultdict(_empty_stats))
+    current_model = 'codex-unknown'
+    prev_total: dict[str, int] | None = None
+    try:
+        with path.open('r', encoding='utf-8', errors='replace') as fh:
+            for line in fh:
+                if 'token_count' not in line and 'turn_context' not in line and 'session_meta' not in line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                rtype = rec.get('type')
+                payload = rec.get('payload')
+                if not isinstance(payload, dict):
+                    continue
+                if rtype == 'turn_context':
+                    m = payload.get('model')
+                    if isinstance(m, str) and m.strip():
+                        current_model = normalize_model_name(m)
+                    continue
+                if rtype == 'session_meta':
+                    m = payload.get('model')
+                    if isinstance(m, str) and m.strip():
+                        current_model = normalize_model_name(m)
+                    continue
+                if rtype != 'event_msg' or payload.get('type') != 'token_count':
+                    continue
+                info = payload.get('info')
+                if not isinstance(info, dict):
+                    continue
+                ts = _parse_ts(rec.get('timestamp'))
+                if ts is None:
+                    try:
+                        ts = path.stat().st_mtime
+                    except OSError:
+                        continue
+                total_u = info.get('total_token_usage')
+                last_u = info.get('last_token_usage')
+                delta_in_total = 0
+                delta_cached = 0
+                delta_cw = 0
+                delta_out = 0
+                delta_reas = 0
+                if isinstance(total_u, dict) and any(k in total_u for k in ('input_tokens', 'output_tokens', 'total_tokens')):
+                    cur_in = max(0, int(total_u.get('input_tokens') or 0))
+                    cur_cached = max(0, int(total_u.get('cached_input_tokens') or 0))
+                    cur_cw = max(0, int(total_u.get('cache_write_input_tokens') or 0))
+                    cur_out = max(0, int(total_u.get('output_tokens') or 0))
+                    cur_reas = max(0, int(total_u.get('reasoning_output_tokens') or 0))
+                    if prev_total is None:
+                        delta_in_total = cur_in
+                        delta_cached = cur_cached
+                        delta_cw = cur_cw
+                        delta_out = cur_out
+                        delta_reas = cur_reas
+                    elif cur_in < prev_total['in'] or cur_out < prev_total['out']:
+                        # Session counter reset — take current snapshot
+                        delta_in_total = cur_in
+                        delta_cached = cur_cached
+                        delta_cw = cur_cw
+                        delta_out = cur_out
+                        delta_reas = cur_reas
+                    else:
+                        delta_in_total = max(0, cur_in - prev_total['in'])
+                        delta_cached = max(0, cur_cached - prev_total['cached'])
+                        delta_cw = max(0, cur_cw - prev_total['cw'])
+                        delta_out = max(0, cur_out - prev_total['out'])
+                        delta_reas = max(0, cur_reas - prev_total['reas'])
+                    prev_total = {
+                        'in': cur_in,
+                        'cached': cur_cached,
+                        'cw': cur_cw,
+                        'out': cur_out,
+                        'reas': cur_reas,
+                    }
+                elif isinstance(last_u, dict):
+                    delta_in_total = max(0, int(last_u.get('input_tokens') or 0))
+                    delta_cached = max(0, int(last_u.get('cached_input_tokens') or 0))
+                    delta_cw = max(0, int(last_u.get('cache_write_input_tokens') or 0))
+                    delta_out = max(0, int(last_u.get('output_tokens') or 0))
+                    delta_reas = max(0, int(last_u.get('reasoning_output_tokens') or 0))
+                else:
+                    continue
+                if delta_in_total == 0 and delta_out == 0 and delta_cached == 0 and delta_cw == 0:
+                    continue
+                # OpenAI Responses/Codex input_tokens includes cached_input_tokens.
+                uncached_in = max(0, delta_in_total - delta_cached)
+                hk = _hour_key_utc(ts)
+                _add_stats(hourly[hk][current_model], {
+                    'input_tokens': uncached_in,
+                    'cached_input_tokens': delta_cached,
+                    'cache_creation_tokens': delta_cw,
+                    'output_tokens': delta_out,
+                    'reasoning_tokens': delta_reas,
+                    'recorded_cost_usd': 0.0,
+                    'turns': 1,
+                })
+    except OSError:
+        return {}
+    return {hk: dict(models) for hk, models in hourly.items()}
+
+
+def _parse_claude_jsonl(path: Path) -> dict[str, dict[str, dict[str, Any]]]:
+    """Parse one Claude Code project JSONL file, deduplicating streaming chunks by message.id."""
+    by_msg: dict[str, tuple[float, str, dict[str, Any]]] = {}
+    anon_idx = 0
+    try:
+        with path.open('r', encoding='utf-8', errors='replace') as fh:
+            for line in fh:
+                if '"usage"' not in line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                msg = rec.get('message')
+                if not isinstance(msg, dict):
+                    continue
+                usage = msg.get('usage')
+                if not isinstance(usage, dict):
+                    continue
+                raw_model = msg.get('model')
+                if not isinstance(raw_model, str) or not raw_model.strip() or raw_model.startswith('<'):
+                    continue
+                ts = _parse_ts(rec.get('timestamp'))
+                if ts is None:
+                    try:
+                        ts = path.stat().st_mtime
+                    except OSError:
+                        continue
+                inp = max(0, int(usage.get('input_tokens') or 0))
+                cr = max(0, int(usage.get('cache_read_input_tokens') or 0))
+                cw = max(0, int(usage.get('cache_creation_input_tokens') or 0))
+                out = max(0, int(usage.get('output_tokens') or 0))
+                details = usage.get('output_tokens_details')
+                reas = max(0, int(details.get('thinking_tokens') or 0)) if isinstance(details, dict) else 0
+                if inp == 0 and cr == 0 and cw == 0 and out == 0:
+                    continue
+                msg_id = str(msg.get('id') or rec.get('requestId') or '').strip()
+                if not msg_id:
+                    anon_idx += 1
+                    msg_id = f'_anon_{anon_idx}'
+                stats = {
+                    'input_tokens': inp,
+                    'cached_input_tokens': cr,
+                    'cache_creation_tokens': cw,
+                    'output_tokens': out,
+                    'reasoning_tokens': reas,
+                    'recorded_cost_usd': 0.0,
+                    'turns': 1,
+                }
+                prev = by_msg.get(msg_id)
+                if prev is None:
+                    by_msg[msg_id] = (ts, normalize_model_name(raw_model), stats)
+                else:
+                    # Keep chunk with highest output_tokens (final streaming frame)
+                    p_stats = prev[2]
+                    if (out, inp + cr + cw) >= (p_stats['output_tokens'], p_stats['input_tokens'] + p_stats['cached_input_tokens'] + p_stats['cache_creation_tokens']):
+                        by_msg[msg_id] = (ts, normalize_model_name(raw_model), stats)
+    except OSError:
+        return {}
+    hourly: dict[str, dict[str, dict[str, Any]]] = defaultdict(lambda: defaultdict(_empty_stats))
+    for ts, model, stats in by_msg.values():
+        _add_stats(hourly[_hour_key_utc(ts)][model], stats)
+    return {hk: dict(models) for hk, models in hourly.items()}
+
+
+def _parse_generic_jsonl(path: Path, default_model: str = 'unknown') -> dict[str, dict[str, dict[str, Any]]]:
+    """Parse generic JSONL transcripts (Pi, Grok, Antigravity) with usage dicts."""
+    hourly: dict[str, dict[str, dict[str, Any]]] = defaultdict(lambda: defaultdict(_empty_stats))
+    try:
+        with path.open('r', encoding='utf-8', errors='replace') as fh:
+            for line in fh:
+                if 'tokens' not in line and 'usage' not in line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                usage = rec.get('usage')
+                msg = rec.get('message')
+                if not isinstance(usage, dict) and isinstance(msg, dict):
+                    usage = msg.get('usage')
+                if not isinstance(usage, dict):
+                    continue
+                ts = _parse_ts(rec.get('timestamp') or rec.get('created_at') or (msg.get('timestamp') if isinstance(msg, dict) else None))
+                if ts is None:
+                    try:
+                        ts = path.stat().st_mtime
+                    except OSError:
+                        continue
+                model = rec.get('model') or (msg.get('model') if isinstance(msg, dict) else None) or default_model
+                inp = max(0, int(usage.get('input_tokens') or usage.get('prompt_tokens') or usage.get('input') or 0))
+                cr = max(0, int(usage.get('cached_input_tokens') or usage.get('cache_read_input_tokens') or usage.get('cacheRead') or 0))
+                cw = max(0, int(usage.get('cache_creation_input_tokens') or usage.get('cacheWrite') or 0))
+                out = max(0, int(usage.get('output_tokens') or usage.get('completion_tokens') or usage.get('output') or 0))
+                reas = max(0, int(usage.get('reasoning_tokens') or usage.get('reasoning_output_tokens') or 0))
+                if inp == 0 and cr == 0 and cw == 0 and out == 0:
+                    continue
+                cost = 0.0
+                raw_cost = usage.get('cost')
+                if isinstance(raw_cost, dict) and raw_cost.get('total') is not None:
+                    try:
+                        cost = max(0.0, float(raw_cost['total']))
+                    except (TypeError, ValueError):
+                        cost = 0.0
+                elif isinstance(raw_cost, (int, float)):
+                    cost = max(0.0, float(raw_cost))
+                hk = _hour_key_utc(ts)
+                _add_stats(hourly[hk][normalize_model_name(str(model))], {
+                    'input_tokens': inp,
+                    'cached_input_tokens': cr,
+                    'cache_creation_tokens': cw,
+                    'output_tokens': out,
+                    'reasoning_tokens': reas,
+                    'recorded_cost_usd': cost,
+                    'turns': 1,
+                })
+    except OSError:
+        return {}
+    return {hk: dict(models) for hk, models in hourly.items()}
+
+
+def _parse_opencode_dir(root: Path) -> list[tuple[Path, str]]:
+    files: list[tuple[Path, str]] = []
+    db_file = root / 'opencode.db'
+    if db_file.is_file():
+        files.append((db_file, 'opencode_db'))
+    msg_dir = root / 'storage' / 'message'
+    if msg_dir.is_dir():
+        for p in msg_dir.rglob('*.json'):
+            if p.is_file():
+                files.append((p, 'opencode_json'))
+    return files
+
+
+def _parse_opencode_json(path: Path) -> dict[str, dict[str, dict[str, Any]]]:
+    try:
+        rec = json.loads(path.read_text(encoding='utf-8', errors='replace'))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(rec, dict):
+        return {}
+    tokens = rec.get('tokens')
+    if not isinstance(tokens, dict):
+        return {}
+    ts = _parse_ts((rec.get('time') or {}).get('completed') if isinstance(rec.get('time'), dict) else rec.get('timestamp'))
+    if ts is None:
+        try:
+            ts = path.stat().st_mtime
+        except OSError:
+            return {}
+    raw_cache_tok = tokens.get('cache')
+    cache: dict[str, Any] = raw_cache_tok if isinstance(raw_cache_tok, dict) else {}
+    inp = max(0, int(tokens.get('input') or 0))
+    out = max(0, int(tokens.get('output') or 0))
+    reas = max(0, int(tokens.get('reasoning') or 0))
+    cr = max(0, int(cache.get('read') or 0))
+    cw = max(0, int(cache.get('write') or 0))
+    if inp == 0 and out == 0 and cr == 0 and cw == 0:
+        return {}
+    model = normalize_model_name(str(rec.get('modelID') or rec.get('model') or 'opencode-unknown'))
+    hk = _hour_key_utc(ts)
+    return {hk: {model: {
+        'input_tokens': inp,
+        'cached_input_tokens': cr,
+        'cache_creation_tokens': cw,
+        'output_tokens': out,
+        'reasoning_tokens': reas,
+        'recorded_cost_usd': max(0.0, float(rec.get('cost') or 0.0)),
+        'turns': 1,
+    }}}
+
+
+# ---------------------------------------------------------------------------
+# Incremental 92-day local retention cache
+# ---------------------------------------------------------------------------
+
+def _discover_source_files(locations: dict[str, dict[str, Any]]) -> dict[str, list[tuple[Path, str]]]:
+    out: dict[str, list[tuple[Path, str]]] = {k: [] for k in SOURCE_META}
+    # Hermes
+    for db in locations['hermes'].get('dbs') or []:
+        out['hermes'].append((db, 'hermes_db'))
+    # Codex
+    seen_codex: set[str] = set()
+    for d in locations['codex'].get('dirs') or []:
+        for p in sorted(d.rglob('*.jsonl')):
+            rp = str(p.resolve())
+            if rp not in seen_codex:
+                seen_codex.add(rp)
+                out['codex'].append((p, 'codex_jsonl'))
+    # Claude
+    seen_claude: set[str] = set()
+    for d in locations['claude'].get('dirs') or []:
+        for p in sorted(d.rglob('*.jsonl')):
+            rp = str(p.resolve())
+            if rp not in seen_claude:
+                seen_claude.add(rp)
+                out['claude'].append((p, 'claude_jsonl'))
+    # OpenCode
+    if locations['opencode']['installed']:
+        out['opencode'].extend(_parse_opencode_dir(locations['opencode']['root']))
+    # Pi
+    if locations['pi']['installed']:
+        pdir = locations['pi']['root'] / 'sessions'
+        if pdir.is_dir():
+            for p in sorted(pdir.rglob('*.jsonl')):
+                out['pi'].append((p, 'generic_jsonl'))
+    # Grok
+    if locations['grok']['installed']:
+        gdir = locations['grok']['root'] / 'sessions'
+        if gdir.is_dir():
+            for p in sorted(gdir.rglob('*.jsonl')):
+                out['grok'].append((p, 'generic_jsonl'))
+    # Antigravity
+    if locations['antigravity']['installed']:
+        adir = locations['antigravity']['root']
+        for sub in ('sessions', 'logs'):
+            sd = adir / sub
+            if sd.is_dir():
+                for p in sorted(sd.rglob('*.jsonl')):
+                    out['antigravity'].append((p, 'generic_jsonl'))
+    return out
+
+
+def _parse_file_by_kind(path: Path, kind: str) -> dict[str, dict[str, dict[str, Any]]]:
+    if kind == 'hermes_db':
+        return _parse_hermes_db(path)
+    if kind == 'codex_jsonl':
+        return _parse_codex_jsonl(path)
+    if kind == 'claude_jsonl':
+        return _parse_claude_jsonl(path)
+    if kind == 'opencode_json':
+        return _parse_opencode_json(path)
+    if kind == 'generic_jsonl':
+        return _parse_generic_jsonl(path)
+    return {}
+
+
+def _prune_cache_entries(
+    cache_files: dict[str, dict[str, Any]],
+    retention_days: int | str,
+    now_ts: float,
+) -> None:
+    """Prune hourly buckets older than retention_days while preserving archived files within retention."""
+    if retention_days == 'unlimited':
+        return
+    try:
+        days = int(retention_days)
+    except (TypeError, ValueError):
+        days = DEFAULT_RETENTION_DAYS
+    cutoff_dt = datetime.fromtimestamp(now_ts, tz=timezone.utc) - timedelta(days=days)
+    cutoff_hour = cutoff_dt.strftime('%Y-%m-%dT%H')
+    to_delete: list[str] = []
+    for fkey, entry in cache_files.items():
+        hourly = entry.get('hourly')
+        if not isinstance(hourly, dict):
+            to_delete.append(fkey)
+            continue
+        for hk in list(hourly.keys()):
+            if hk < cutoff_hour:
+                hourly.pop(hk, None)
+        if not hourly and entry.get('archived'):
+            to_delete.append(fkey)
+    for fkey in to_delete:
+        cache_files.pop(fkey, None)
+
+
+def refresh_and_load_cache(
+    hermes_home: Path | str | None = None,
+    *,
+    user_home: Path | str | None = None,
+    config: dict[str, Any] | None = None,
+    force_refresh: bool = False,
+    now_ts: float | None = None,
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]], dict[str, int]]:
+    """Incrementally scan enabled machine sources and update the 92-day local retention cache."""
+    cfg = config if config is not None else read_analytics_config(hermes_home)
+    ts = time.time() if now_ts is None else float(now_ts)
+    locations = discover_source_locations(hermes_home, user_home=user_home)
+    source_files = _discover_source_files(locations)
+    cpath = usage_cache_path(hermes_home)
+
+    with _rt.portable_file_lock(cpath, timeout=10.0):
+        raw_cache = _rt._read_json_unlocked(cpath, {})
+        if not isinstance(raw_cache, dict) or raw_cache.get('version') != ANALYTICS_CONTRACT_VERSION:
+            raw_cache = {'version': ANALYTICS_CONTRACT_VERSION, 'files': {}}
+        raw_files = raw_cache.get('files')
+        cache_files: dict[str, dict[str, Any]] = raw_files if isinstance(raw_files, dict) else {}
+        raw_cache['files'] = cache_files
+
+        seen_keys: set[str] = set()
+        files_scanned_by_source: dict[str, int] = {k: 0 for k in SOURCE_META}
+        dirty = False
+
+        for src_id, items in source_files.items():
+            if not cfg['enabled_sources'].get(src_id, True):
+                continue
+            files_scanned_by_source[src_id] = len(items)
+            for path, kind in items:
+                try:
+                    st = path.stat()
+                except OSError:
+                    continue
+                fkey = f'{src_id}::{path.resolve()}'
+                seen_keys.add(fkey)
+                existing = cache_files.get(fkey)
+                mtime_ns = int(getattr(st, 'st_mtime_ns', int(st.st_mtime * 1e9)))
+                size = int(st.st_size)
+                if (
+                    not force_refresh
+                    and isinstance(existing, dict)
+                    and existing.get('mtime_ns') == mtime_ns
+                    and existing.get('size') == size
+                    and isinstance(existing.get('hourly'), dict)
+                ):
+                    if existing.get('archived'):
+                        existing['archived'] = False
+                        dirty = True
+                    continue
+                hourly = _parse_file_by_kind(path, kind)
+                cache_files[fkey] = {
+                    'source': src_id,
+                    'mtime_ns': mtime_ns,
+                    'size': size,
+                    'archived': False,
+                    'hourly': hourly,
+                }
+                dirty = True
+
+        # Retain previously scanned files that were rotated/pruned on disk (e.g. Claude 30-day cleanup)
+        # for up to retention_days so 90-day analytics stay intact!
+        for fkey, entry in list(cache_files.items()):
+            if fkey not in seen_keys and isinstance(entry, dict):
+                src_id = str(entry.get('source') or '')
+                if cfg['enabled_sources'].get(src_id, True) and not entry.get('archived'):
+                    entry['archived'] = True
+                    dirty = True
+
+        _prune_cache_entries(cache_files, cfg['retention_days'], ts)
+        if dirty or not cpath.exists():
+            raw_cache['updated_at'] = _rt.now_iso()
+            _rt._write_json_atomic(cpath, raw_cache)
+
+    return raw_cache, locations, files_scanned_by_source
+
+
+# ---------------------------------------------------------------------------
+# Public query API: build_usage_summary
+# ---------------------------------------------------------------------------
+
+def build_usage_summary(
+    hermes_home: Path | str | None = None,
+    *,
+    user_home: Path | str | None = None,
+    window: str = '30d',
+    tz: str | None = None,
+    source_filter: str | None = None,
+    refresh: bool = False,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Compute T3 Code-grade cost, token & cache analytics summary for 24h / 7d / 30d / 90d."""
+    t0 = time.monotonic()
+    win = window.strip().lower() if isinstance(window, str) else '30d'
+    if win not in VALID_WINDOWS:
+        raise ValueError(f'Invalid analytics window {window!r}. Expected one of {VALID_WINDOWS}.')
+
+    ts = time.time() if now_ts is None else float(now_ts)
+    tz_obj, tz_label = _resolve_tz(tz)
+    cfg = read_analytics_config(hermes_home)
+    cache, locations, files_scanned = refresh_and_load_cache(
+        hermes_home,
+        user_home=user_home,
+        config=cfg,
+        force_refresh=refresh,
+        now_ts=ts,
+    )
+
+    now_local = datetime.fromtimestamp(ts, tz=tz_obj)
+    resolution = 'hourly' if win == '24h' else 'daily'
+    bucket_keys: list[str] = []
+    bucket_labels: dict[str, str] = {}
+    if resolution == 'hourly':
+        end_hour = now_local.replace(minute=0, second=0, microsecond=0)
+        start_dt = end_hour - timedelta(hours=23)
+        for i in range(24):
+            dt_i = start_dt + timedelta(hours=i)
+            # DST-safe UTC hour key for lookup, local label for display
+            bk = dt_i.astimezone(timezone.utc).strftime('%Y-%m-%dT%H')
+            bucket_keys.append(bk)
+            bucket_labels[bk] = dt_i.strftime('%H:00')
+        since_utc_hour = bucket_keys[0]
+        until_utc_hour = bucket_keys[-1]
+    else:
+        num_days = {'7d': 7, '30d': 30, '90d': 90}[win]
+        end_day = now_local.date()
+        start_day = end_day - timedelta(days=num_days - 1)
+        for i in range(num_days):
+            d_i = start_day + timedelta(days=i)
+            bk = d_i.isoformat()
+            bucket_keys.append(bk)
+            bucket_labels[bk] = d_i.strftime('%b %d')
+        # Wide UTC bounds covering full local start_day..end_day across any timezone offset
+        since_utc_hour = (datetime(start_day.year, start_day.month, start_day.day, tzinfo=timezone.utc) - timedelta(hours=14)).strftime('%Y-%m-%dT%H')
+        until_utc_hour = (datetime(end_day.year, end_day.month, end_day.day, 23, tzinfo=timezone.utc) + timedelta(hours=14)).strftime('%Y-%m-%dT%H')
+
+    bucket_set = set(bucket_keys)
+    aliases = cfg['model_aliases']
+    custom_pricing = cfg['custom_pricing']
+    mfilter = cfg['model_filter']
+    filter_mode = mfilter['mode']
+    filter_set = {m.lower() for m in mfilter['models']}
+    src_filter_clean = source_filter.strip().lower() if isinstance(source_filter, str) and source_filter.strip() else None
+
+    def _apply_alias_and_filter(raw_model: str) -> str | None:
+        mapped = aliases.get(raw_model) or aliases.get(normalize_model_name(raw_model)) or raw_model
+        if filter_mode == 'include' and filter_set:
+            if mapped.lower() not in filter_set and raw_model.lower() not in filter_set:
+                return None
+        elif filter_mode == 'exclude' and filter_set:
+            if mapped.lower() in filter_set or raw_model.lower() in filter_set:
+                return None
+        return mapped
+
+    # Accumulators
+    bucket_acc: dict[str, dict[str, Any]] = {
+        bk: {
+            **_empty_stats(),
+            'cost_usd': 0.0,
+            'by_source': defaultdict(lambda: {'cost_usd': 0.0, 'total_tokens': 0}),
+            'by_model': defaultdict(lambda: {'cost_usd': 0.0, 'total_tokens': 0}),
+        }
+        for bk in bucket_keys
+    }
+    model_acc: dict[str, dict[str, Any]] = defaultdict(lambda: {**_empty_stats(), 'cost_usd': 0.0, 'sources': set(), 'pricing_source': 'default'})
+    source_acc: dict[str, dict[str, Any]] = {
+        sid: {**_empty_stats(), 'cost_usd': 0.0, 'last_hour_utc': None, 'archived_files': 0}
+        for sid in SOURCE_META
+    }
+    totals = {**_empty_stats(), 'cost_usd': 0.0}
+    unpriced_models: set[str] = set()
+
+    raw_cf = cache.get('files') if isinstance(cache, dict) else None
+    cache_files: dict[str, Any] = raw_cf if isinstance(raw_cf, dict) else {}
+    for entry in cache_files.values():
+        if not isinstance(entry, dict):
+            continue
+        src_id = str(entry.get('source') or '')
+        if src_id not in SOURCE_META:
+            continue
+        if not cfg['enabled_sources'].get(src_id, True):
+            continue
+        if src_filter_clean and src_filter_clean != 'all' and src_id != src_filter_clean:
+            continue
+        if entry.get('archived'):
+            source_acc[src_id]['archived_files'] += 1
+        hourly = entry.get('hourly')
+        if not isinstance(hourly, dict):
+            continue
+        for hk_utc, models_map in hourly.items():
+            if hk_utc < since_utc_hour or hk_utc > until_utc_hour:
+                continue
+            if resolution == 'hourly':
+                bk = hk_utc
+            else:
+                try:
+                    dt_utc = datetime.strptime(hk_utc, '%Y-%m-%dT%H').replace(tzinfo=timezone.utc)
+                    bk = dt_utc.astimezone(tz_obj).date().isoformat()
+                except ValueError:
+                    continue
+            if bk not in bucket_set:
+                continue
+            if not isinstance(models_map, dict):
+                continue
+            for raw_model, st in models_map.items():
+                if not isinstance(st, dict):
+                    continue
+                model_name = _apply_alias_and_filter(str(raw_model))
+                if model_name is None:
+                    continue
+                inp = int(st.get('input_tokens', 0) or 0)
+                cr = int(st.get('cached_input_tokens', 0) or 0)
+                cw = int(st.get('cache_creation_tokens', 0) or 0)
+                out = int(st.get('output_tokens', 0) or 0)
+                reas = int(st.get('reasoning_tokens', 0) or 0)
+                rec_cost = float(st.get('recorded_cost_usd', 0.0) or 0.0)
+                turns = int(st.get('turns', 0) or 0)
+                tok_total = inp + cr + cw + out
+                if tok_total == 0:
+                    continue
+                cost_usd, pricing_src = compute_cost_usd(
+                    model_name,
+                    input_tokens=inp,
+                    cached_input_tokens=cr,
+                    cache_creation_tokens=cw,
+                    output_tokens=out,
+                    custom_pricing=custom_pricing,
+                    recorded_cost_usd=rec_cost,
+                )
+                if pricing_src == 'unpriced':
+                    unpriced_models.add(model_name)
+                delta = {
+                    'input_tokens': inp,
+                    'cached_input_tokens': cr,
+                    'cache_creation_tokens': cw,
+                    'output_tokens': out,
+                    'reasoning_tokens': reas,
+                    'recorded_cost_usd': rec_cost,
+                    'turns': turns,
+                }
+                # Bucket
+                b = bucket_acc[bk]
+                _add_stats(b, delta)
+                b['cost_usd'] += cost_usd
+                b['by_source'][src_id]['cost_usd'] += cost_usd
+                b['by_source'][src_id]['total_tokens'] += tok_total
+                b['by_model'][model_name]['cost_usd'] += cost_usd
+                b['by_model'][model_name]['total_tokens'] += tok_total
+                # Model
+                m = model_acc[model_name]
+                _add_stats(m, delta)
+                m['cost_usd'] += cost_usd
+                m['sources'].add(src_id)
+                m['pricing_source'] = pricing_src
+                # Source
+                s = source_acc[src_id]
+                _add_stats(s, delta)
+                s['cost_usd'] += cost_usd
+                if s['last_hour_utc'] is None or hk_utc > s['last_hour_utc']:
+                    s['last_hour_utc'] = hk_utc
+                # Totals
+                _add_stats(totals, delta)
+                totals['cost_usd'] += cost_usd
+
+    def _calc_cache_hit(inp: int, cr: int) -> float | None:
+        denom = inp + cr
+        if denom <= 0:
+            return None
+        return round((cr / denom) * 100.0, 2)
+
+    total_tokens = totals['input_tokens'] + totals['cached_input_tokens'] + totals['cache_creation_tokens'] + totals['output_tokens']
+    totals_out = {
+        'cost_usd': round(totals['cost_usd'], 4),
+        'total_tokens': total_tokens,
+        'input_tokens': totals['input_tokens'],
+        'cached_input_tokens': totals['cached_input_tokens'],
+        'cache_creation_tokens': totals['cache_creation_tokens'],
+        'output_tokens': totals['output_tokens'],
+        'reasoning_tokens': totals['reasoning_tokens'],
+        'cache_hit_rate': _calc_cache_hit(totals['input_tokens'], totals['cached_input_tokens']),
+        'turns': totals['turns'],
+        'usage_status': 'complete' if (total_tokens > 0 and not unpriced_models) else ('partial' if total_tokens > 0 else 'unavailable'),
+    }
+
+    buckets_out: list[dict[str, Any]] = []
+    for bk in bucket_keys:
+        b = bucket_acc[bk]
+        btok = b['input_tokens'] + b['cached_input_tokens'] + b['cache_creation_tokens'] + b['output_tokens']
+        buckets_out.append({
+            'key': bk,
+            'label': bucket_labels[bk],
+            'cost_usd': round(b['cost_usd'], 4),
+            'total_tokens': btok,
+            'input_tokens': b['input_tokens'],
+            'cached_input_tokens': b['cached_input_tokens'],
+            'cache_creation_tokens': b['cache_creation_tokens'],
+            'output_tokens': b['output_tokens'],
+            'reasoning_tokens': b['reasoning_tokens'],
+            'turns': b['turns'],
+            'by_source': {k: {'cost_usd': round(v['cost_usd'], 4), 'total_tokens': v['total_tokens']} for k, v in b['by_source'].items()},
+            'by_model': {k: {'cost_usd': round(v['cost_usd'], 4), 'total_tokens': v['total_tokens']} for k, v in b['by_model'].items()},
+        })
+
+    by_model_out: list[dict[str, Any]] = []
+    for model_name, m in model_acc.items():
+        mtok = m['input_tokens'] + m['cached_input_tokens'] + m['cache_creation_tokens'] + m['output_tokens']
+        rates, _ = lookup_model_pricing(model_name, custom_pricing)
+        by_model_out.append({
+            'model': model_name,
+            'sources': sorted(m['sources']),
+            'cost_usd': round(m['cost_usd'], 4),
+            'total_tokens': mtok,
+            'input_tokens': m['input_tokens'],
+            'cached_input_tokens': m['cached_input_tokens'],
+            'cache_creation_tokens': m['cache_creation_tokens'],
+            'output_tokens': m['output_tokens'],
+            'reasoning_tokens': m['reasoning_tokens'],
+            'cache_hit_rate': _calc_cache_hit(m['input_tokens'], m['cached_input_tokens']),
+            'turns': m['turns'],
+            'pricing_source': m['pricing_source'],
+            'rates_per_m': {
+                'input_per_m': rates[0],
+                'cached_input_per_m': rates[1],
+                'cache_write_per_m': rates[2],
+                'output_per_m': rates[3],
+            } if rates is not None else None,
+        })
+    by_model_out.sort(key=lambda r: (-r['cost_usd'], -r['total_tokens'], r['model']))
+
+    by_source_out: list[dict[str, Any]] = []
+    for sid, meta in SOURCE_META.items():
+        loc = locations[sid]
+        s = source_acc[sid]
+        stok = s['input_tokens'] + s['cached_input_tokens'] + s['cache_creation_tokens'] + s['output_tokens']
+        by_source_out.append({
+            'id': sid,
+            'label': meta['label'],
+            'kind': meta['kind'],
+            'installed': bool(loc['installed']),
+            'enabled': bool(cfg['enabled_sources'].get(sid, True)),
+            'paths_count': len(loc['paths']),
+            'files_scanned': files_scanned.get(sid, 0),
+            'archived_files': s['archived_files'],
+            'cost_usd': round(s['cost_usd'], 4),
+            'total_tokens': stok,
+            'input_tokens': s['input_tokens'],
+            'cached_input_tokens': s['cached_input_tokens'],
+            'cache_creation_tokens': s['cache_creation_tokens'],
+            'output_tokens': s['output_tokens'],
+            'reasoning_tokens': s['reasoning_tokens'],
+            'cache_hit_rate': _calc_cache_hit(s['input_tokens'], s['cached_input_tokens']),
+            'turns': s['turns'],
+            'last_activity_utc': (s['last_hour_utc'] + ':00:00Z') if s['last_hour_utc'] else None,
+        })
+
+    scan_ms = int((time.monotonic() - t0) * 1000)
+    return {
+        'contract_version': ANALYTICS_CONTRACT_VERSION,
+        'window': win,
+        'resolution': resolution,
+        'time_zone': tz_label,
+        'read_at': _rt.now_iso(),
+        'scan_duration_ms': scan_ms,
+        'retention_days': cfg['retention_days'],
+        'totals': totals_out,
+        'buckets': buckets_out,
+        'by_model': by_model_out,
+        'by_source': by_source_out,
+        'unpriced_models': sorted(unpriced_models),
+        'config': cfg,
+    }

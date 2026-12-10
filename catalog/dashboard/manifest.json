@@ -1,0 +1,6 @@
+{
+  "name": "accounts-limits",
+  "display_name": "Accounts & Limits",
+  "version": "5.0.0",
+  "api": "plugin_api.py"
+}
