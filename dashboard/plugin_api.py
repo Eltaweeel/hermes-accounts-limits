@@ -20,7 +20,7 @@ from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
 logger = logging.getLogger(__name__)
 
@@ -1477,17 +1477,41 @@ class AccountController:
             **summary,
         }
 
+    def _analytics_sources_meta(self, ua, cfg: dict[str, Any]) -> dict[str, dict[str, Any]]:
+        allow_other = cfg.get('include_other_profiles') is True
+        locs = ua.discover_source_locations(
+            self.home,
+            user_home=self.agy.live_home,
+            include_other_profiles=allow_other,
+        )
+        out: dict[str, dict[str, Any]] = {}
+        for sid, meta in ua.SOURCE_META.items():
+            loc = locs[sid]
+            entry: dict[str, Any] = {
+                'id': sid,
+                'label': meta['label'],
+                'kind': meta['kind'],
+                'installed': bool(loc['installed']),
+                'enabled': bool(cfg['enabled_sources'].get(sid, True)),
+                'paths_count': len(loc['paths']),
+            }
+            if sid == 'hermes':
+                entry['profile_scope'] = 'all_profiles' if allow_other else 'active_profile'
+            out[sid] = entry
+        return out
+
     def analytics_config(self):
         self._check_scope()
         ua = _load_analytics_module()
         rt = _load_runtime_module()
+        cfg = ua.read_analytics_config(self.home)
         return {
             'api_version': 4,
             'plugin_version': rt.PLUGIN_VERSION,
             'profile': self._profile_name(),
             'fetched_at': now_iso(),
-            'config': ua.read_analytics_config(self.home),
-            'sources': ua.SOURCE_META,
+            'config': cfg,
+            'sources': self._analytics_sources_meta(ua, cfg),
             'retention_presets': list(ua.VALID_RETENTION_PRESETS),
         }
 
@@ -1502,6 +1526,7 @@ class AccountController:
             'profile': self._profile_name(),
             'fetched_at': now_iso(),
             'config': cfg,
+            'sources': self._analytics_sources_meta(ua, cfg),
         }
 
     def machine_inventory(self, *, window='30d', tz=None, refresh=False):
@@ -1572,10 +1597,17 @@ class PoolRatioRequest(BaseModel):
 class AnalyticsConfigRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
     enabled_sources: dict[str, bool] | None = None
+    include_other_profiles: StrictBool | None = None
     retention_days: int | str | None = None
     custom_pricing: dict[str, dict[str, float]] | None = None
     model_aliases: dict[str, str] | None = None
     model_filter: dict[str, Any] | None = None
+
+    @model_validator(mode='after')
+    def _reject_null_include_other_profiles(self):
+        if 'include_other_profiles' in self.model_fields_set and self.include_other_profiles is None:
+            raise ValueError('include_other_profiles must be a boolean')
+        return self
 
 
 class SessionBindingRequest(BaseModel):

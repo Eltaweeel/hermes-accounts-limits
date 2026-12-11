@@ -658,3 +658,50 @@ test('Cost & Tokens (90d) tab renders KPIs, sources, models, unpriced badge, and
   assert.equal(h.calls[0][1].method,'POST');
   assert.equal(h.calls[0][1].body.retention_days,92);
 });
+
+test('backendMissing 404 banner offers Retry connection that clears latch and re-enables queries',async()=>{
+  const h=await load();
+  h.setStatus({data:undefined,isError:true,error:Object.assign(new Error('HTTP 404: Plugin not found'),{status:404})});
+  h.ctx.rest=async()=>{throw Object.assign(new Error('HTTP 404: Plugin not found'),{status:404});};
+  const tree1=h.render('routes');
+  const statusQ=h.queries.find(q=>q.queryKey.at(-1)==='status');
+  assert.ok(statusQ,'status query registered');
+  await assert.rejects(()=>statusQ.queryFn(),/404/);
+  const tree2=h.render('routes');
+  assert.ok(nodes(tree2).find(n=>n.props['data-backend-missing']==='true'),'renders backend missing banner');
+  const retryBtn=nodes(tree2).find(n=>n.props['data-retry-backend']==='true');
+  assert.ok(retryBtn,'renders Retry connection button');
+  h.setStatus({data:status({plugin_version:'5.0.0'}),isError:false});
+  retryBtn.props.onClick();
+  assert.equal(h.invalidations.length,1,'invalidates scope queries on retry');
+  const tree3=h.render('routes');
+  assert.equal(nodes(tree3).find(n=>n.props['data-backend-missing']==='true'),undefined,'clears missing banner after retry');
+});
+
+test('AnalyticsSettings include_other_profiles checkbox defaults off and posts explicit booleans',async()=>{
+  const h=await load();
+  h.setAnalyticsSummary({data:{
+    window:'30d',time_zone:'UTC',retention_days:92,
+    totals:{cost_usd:10,total_tokens:1000,input_tokens:1000,cached_input_tokens:0,cache_creation_tokens:0,output_tokens:0,cache_hit_rate:null,turns:1,usage_status:'complete'},
+    buckets:[],by_source:[],by_model:[],unpriced_models:[]
+  },isError:false,isLoading:false,isFetching:false});
+  h.setAnalyticsConfig({data:{
+    config:{retention_days:92,enabled_sources:{hermes:true},include_other_profiles:false,model_aliases:{},custom_pricing:{},model_filter:{mode:'all',models:[]}},
+    sources:{hermes:{label:'Hermes Agent',profile_scope:'active_profile',paths_count:1}},
+    retention_presets:[30,60,90,92,180,365,'unlimited']
+  },isError:false,isLoading:false,isFetching:false});
+  const tree1=h.render('routes');
+  nodes(tree1).find(n=>n.props['data-view-tab']==='analytics').props.onClick();
+  const tree2=h.render('routes');
+  nodes(tree2).find(n=>n.props['data-analytics-settings-toggle']==='true').props.onClick();
+  const tree3=h.render('routes');
+  const cb=nodes(tree3).find(n=>n.props['data-include-other-profiles']==='true');
+  assert.ok(cb,'renders include_other_profiles checkbox');
+  assert.equal(cb.props.checked,false);
+  h.ctx.rest=async(path,opts)=>{h.calls.push([path,opts]);return {config:{include_other_profiles:true}};};
+  cb.props.onChange();
+  await flush();
+  assert.equal(h.calls[0][0],'/analytics/config');
+  assert.equal(h.calls[0][1].method,'POST');
+  assert.deepEqual({...h.calls[0][1].body},{include_other_profiles:true});
+});

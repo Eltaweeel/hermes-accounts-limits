@@ -4,7 +4,7 @@ import {
   COMPOSER_AREAS, SESSION_ROW_AREAS,
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger
 } from '@hermes/plugin-sdk';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { jsx, jsxs } from 'react/jsx-runtime';
 
 const PATH = '/accounts-limits';
@@ -1124,11 +1124,15 @@ function AnalyticsSettingsPanel({ configData, saveMutation }) {
   const [priceCacheWrite, setPriceCacheWrite] = useState('1.25');
   const [priceOut, setPriceOut] = useState('10.00');
   const enabledSources = cfg.enabled_sources ?? {};
+  const includeOtherProfiles = cfg.include_other_profiles === true;
   const aliases = cfg.model_aliases ?? {};
   const customPricing = cfg.custom_pricing ?? {};
   const saving = Boolean(saveMutation?.isPending);
   const toggleSource = id => {
     saveMutation.mutate({ enabled_sources: { ...enabledSources, [id]: !enabledSources[id] } });
+  };
+  const toggleOtherProfiles = () => {
+    saveMutation.mutate({ include_other_profiles: !includeOtherProfiles });
   };
   const saveRetentionAndFilter = () => {
     const models = filterModels.split(',').map(s => s.trim()).filter(Boolean);
@@ -1178,6 +1182,10 @@ function AnalyticsSettingsPanel({ configData, saveMutation }) {
           jsx('span', { children: meta?.label || id })
         ]
       }, id)) }),
+      jsxs('label', { className: 'al-check', style: { marginTop: 2 }, children: [
+        jsx('input', { type: 'checkbox', 'data-include-other-profiles': 'true', checked: includeOtherProfiles, disabled: saving, onChange: toggleOtherProfiles }),
+        jsx('span', { children: 'Include other Hermes profiles (off by default: active profile only)' })
+      ] }),
       jsxs('div', { className: 'al-row', children: [
         jsx('label', { className: 'al-faint', children: 'Retention:' }),
         jsx('select', { className: 'al-select', 'data-retention-select': 'true', value: retention, disabled: saving,
@@ -1391,6 +1399,23 @@ function AnalyticsSection({ ctx, runtime, scope, safe, enabled }) {
 }
 function AccountsPage({ ctx, runtime, scope }) {
   const [activeTab, setActiveTab] = useState('limits');
+  const client = useQueryClient();
+  const currentScopeKey = scopeKey(scope);
+  const resetScopeQueries = () => {
+    const filter = { queryKey: ['accounts-limits', scope.connectionId, scope.profile, scope.epoch] };
+    if (typeof client.resetQueries === 'function') void client.resetQueries(filter);
+    else void client.invalidateQueries?.(filter);
+  };
+  const retryBackend = () => {
+    if (runtime.backendMissing?.get?.() === currentScopeKey) runtime.backendMissing.set(null);
+    resetScopeQueries();
+  };
+  useEffect(() => {
+    if (runtime.backendMissing?.get?.() === currentScopeKey) {
+      runtime.backendMissing.set(null);
+      resetScopeQueries();
+    }
+  }, [currentScopeKey]);
   const status = useScopedQuery(ctx, runtime, scope, 'status');
   const accountsQuery = useScopedQuery(ctx, runtime, scope, 'accounts');
   const backendMissing = isBackendNotFound(runtime, scope, status) || isBackendNotFound(runtime, scope, accountsQuery);
@@ -1404,7 +1429,6 @@ function AccountsPage({ ctx, runtime, scope }) {
   const bindMutation = useSessionBindingMutation(ctx, runtime, scope);
   const recoverMutation = useRecoverMutation(ctx, runtime, scope);
   const ratioMutation = usePoolRatioMutation(ctx, runtime, scope);
-  const client = useQueryClient();
   const controlsState = useValue(runtime.usageControls);
   const controlsKey = scopeKey(scope);
   const controls = controlsState.key === controlsKey ? controlsState : { key: controlsKey, details: {}, expanded: {} };
@@ -1488,8 +1512,9 @@ function AccountsPage({ ctx, runtime, scope }) {
       jsx('button', { type: 'button', role: 'tab', 'aria-selected': activeTab === 'limits', 'data-view-tab': 'limits', className: `al-tab ${activeTab === 'limits' ? 'al-active' : ''}`, onClick: () => setActiveTab('limits'), children: 'Limits & Routing' }),
       jsx('button', { type: 'button', role: 'tab', 'aria-selected': activeTab === 'analytics', 'data-view-tab': 'analytics', className: `al-tab ${activeTab === 'analytics' ? 'al-active' : ''}`, onClick: () => setActiveTab('analytics'), children: 'Cost & Tokens (90d)' })
     ] }) : null,
-    backendMissing ? jsxs('div', { role: 'alert', className: 'al-banner al-warn', 'data-backend-missing': 'true', children: [
-      'Accounts & Limits backend is not installed on this gateway host (HTTP 404). Install and enable the full accounts-limits plugin on the gateway to manage accounts, pools, and live limits.'
+    backendMissing ? jsxs('div', { role: 'alert', className: 'al-banner al-warn', 'data-backend-missing': 'true', style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }, children: [
+      jsx('span', { children: 'Accounts & Limits backend is not installed or not enabled on this gateway host (HTTP 404). Install and enable the accounts-limits plugin on this gateway (or switch to the gateway connection where it is installed), then retry.' }),
+      jsx('button', { type: 'button', className: 'al-btn', 'data-retry-backend': 'true', onClick: retryBackend, children: '↻ Retry connection' })
     ] }) : activeTab === 'analytics' ? jsxs('div', { children: [
       message ? jsx('p', { role: 'status', 'aria-live': 'polite', className: 'al-banner al-info', children: message }) : null,
       jsx(AnalyticsSection, { ctx, runtime, scope, safe, enabled: activeTab === 'analytics' })

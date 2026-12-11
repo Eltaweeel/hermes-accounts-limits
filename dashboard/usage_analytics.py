@@ -126,6 +126,7 @@ def usage_cache_path(home: Path | str | None = None) -> Path:
 def default_analytics_config() -> dict[str, Any]:
     return {
         'enabled_sources': {k: True for k in SOURCE_META},
+        'include_other_profiles': False,
         'retention_days': DEFAULT_RETENTION_DAYS,
         'custom_pricing': {},
         'model_aliases': {},
@@ -144,6 +145,9 @@ def normalize_analytics_config(raw: Any) -> dict[str, Any]:
         for k in SOURCE_META:
             if k in src_in:
                 base['enabled_sources'][k] = bool(src_in[k])
+
+    # include_other_profiles: explicit boolean true only (off by default)
+    base['include_other_profiles'] = raw.get('include_other_profiles') is True
 
     # retention_days
     ret = raw.get('retention_days', DEFAULT_RETENTION_DAYS)
@@ -229,12 +233,14 @@ def write_analytics_config(home: Path | str | None, patch_doc: dict[str, Any]) -
     with _rt.portable_file_lock(path, timeout=5.0):
         cur = normalize_analytics_config(_rt._read_json_unlocked(path, {}))
         if isinstance(patch_doc, dict):
-            for key in ('enabled_sources', 'retention_days', 'custom_pricing', 'model_aliases', 'model_filter'):
+            for key in ('enabled_sources', 'include_other_profiles', 'retention_days', 'custom_pricing', 'model_aliases', 'model_filter'):
                 if key in patch_doc:
                     if key == 'enabled_sources' and isinstance(patch_doc[key], dict):
                         merged = dict(cur['enabled_sources'])
                         merged.update(patch_doc[key])
                         cur['enabled_sources'] = merged
+                    elif key == 'include_other_profiles':
+                        cur['include_other_profiles'] = patch_doc[key] is True
                     else:
                         cur[key] = patch_doc[key]
         cleaned = normalize_analytics_config(cur)
@@ -397,14 +403,34 @@ def _hour_key_utc(ts: float) -> str:
 # Source directory discovery (cross-platform, honors env overrides)
 # ---------------------------------------------------------------------------
 
+def _active_hermes_db_path(hermes_home: Path | str | None = None) -> Path:
+    h_home = Path(hermes_home) if hermes_home is not None else _rt.default_hermes_home()
+    return (h_home / 'state.db').resolve()
+
+
+def _is_active_hermes_cache_key(fkey: str, active_db: Path) -> bool:
+    if not fkey.startswith('hermes::'):
+        return False
+    raw_path = fkey[len('hermes::'):]
+    if not raw_path:
+        return False
+    try:
+        return Path(raw_path).resolve() == active_db
+    except OSError:
+        return raw_path == str(active_db)
+
+
 def discover_source_locations(
     hermes_home: Path | str | None = None,
     user_home: Path | str | None = None,
+    *,
+    include_other_profiles: bool = False,
 ) -> dict[str, dict[str, Any]]:
     h_home = Path(hermes_home) if hermes_home is not None else _rt.default_hermes_home()
     u_home = Path(user_home) if user_home is not None else Path.home()
+    allow_other_profiles = include_other_profiles is True
 
-    # 1. Hermes Agent DBs (active home + sibling/child profiles under root .hermes)
+    # 1. Hermes Agent DBs (active profile only by default; sibling/root profiles opt-in)
     hermes_dbs: list[Path] = []
     seen_dbs: set[str] = set()
 
@@ -416,14 +442,14 @@ def discover_source_locations(
                 hermes_dbs.append(p)
 
     _add_db(h_home / 'state.db')
-    profiles_dir = h_home / 'profiles'
-    if profiles_dir.is_dir():
-        for sub in sorted(profiles_dir.iterdir()):
-            if sub.is_dir():
-                _add_db(sub / 'state.db')
-    # If h_home itself is inside <root>/profiles/<name>, also include root state.db only if same owner dir
-    if h_home.parent.name == 'profiles':
-        _add_db(h_home.parent.parent / 'state.db')
+    if allow_other_profiles:
+        profiles_dir = h_home.parent if h_home.parent.name == 'profiles' else (h_home / 'profiles')
+        if profiles_dir.is_dir():
+            for sub in sorted(profiles_dir.iterdir()):
+                if sub.is_dir():
+                    _add_db(sub / 'state.db')
+        if h_home.parent.name == 'profiles':
+            _add_db(h_home.parent.parent / 'state.db')
 
     # 2. Codex CLI
     codex_env = os.environ.get('CODEX_HOME', '').strip()
@@ -996,7 +1022,13 @@ def refresh_and_load_cache(
     """Incrementally scan enabled machine sources and update the 92-day local retention cache."""
     cfg = config if config is not None else read_analytics_config(hermes_home)
     ts = time.time() if now_ts is None else float(now_ts)
-    locations = discover_source_locations(hermes_home, user_home=user_home)
+    allow_other_profiles = cfg.get('include_other_profiles') is True
+    active_hermes_db = _active_hermes_db_path(hermes_home)
+    locations = discover_source_locations(
+        hermes_home,
+        user_home=user_home,
+        include_other_profiles=allow_other_profiles,
+    )
     source_files = _discover_source_files(locations)
     cpath = usage_cache_path(hermes_home)
 
@@ -1048,10 +1080,15 @@ def refresh_and_load_cache(
                 dirty = True
 
         # Retain previously scanned files that were rotated/pruned on disk (e.g. Claude 30-day cleanup)
-        # for up to retention_days so 90-day analytics stay intact!
+        # for up to retention_days so 90-day analytics stay intact, while immediately dropping
+        # out-of-scope sibling/root Hermes profile DBs when cross-profile analytics is disabled.
         for fkey, entry in list(cache_files.items()):
             if fkey not in seen_keys and isinstance(entry, dict):
                 src_id = str(entry.get('source') or '')
+                if src_id == 'hermes' and not allow_other_profiles and not _is_active_hermes_cache_key(fkey, active_hermes_db):
+                    cache_files.pop(fkey, None)
+                    dirty = True
+                    continue
                 if cfg['enabled_sources'].get(src_id, True) and not entry.get('archived'):
                     entry['archived'] = True
                     dirty = True
@@ -1159,13 +1196,17 @@ def build_usage_summary(
     totals = {**_empty_stats(), 'cost_usd': 0.0}
     unpriced_models: set[str] = set()
 
+    allow_other_profiles = cfg.get('include_other_profiles') is True
+    active_hermes_db = _active_hermes_db_path(hermes_home)
     raw_cf = cache.get('files') if isinstance(cache, dict) else None
     cache_files: dict[str, Any] = raw_cf if isinstance(raw_cf, dict) else {}
-    for entry in cache_files.values():
+    for fkey, entry in cache_files.items():
         if not isinstance(entry, dict):
             continue
         src_id = str(entry.get('source') or '')
         if src_id not in SOURCE_META:
+            continue
+        if src_id == 'hermes' and not allow_other_profiles and not _is_active_hermes_cache_key(str(fkey), active_hermes_db):
             continue
         if not cfg['enabled_sources'].get(src_id, True):
             continue
@@ -1321,7 +1362,7 @@ def build_usage_summary(
         loc = locations[sid]
         s = source_acc[sid]
         stok = s['input_tokens'] + s['cached_input_tokens'] + s['cache_creation_tokens'] + s['output_tokens']
-        by_source_out.append({
+        entry_out = {
             'id': sid,
             'label': meta['label'],
             'kind': meta['kind'],
@@ -1340,7 +1381,10 @@ def build_usage_summary(
             'cache_hit_rate': _calc_cache_hit(s['input_tokens'], s['cached_input_tokens']),
             'turns': s['turns'],
             'last_activity_utc': (s['last_hour_utc'] + ':00:00Z') if s['last_hour_utc'] else None,
-        })
+        }
+        if sid == 'hermes':
+            entry_out['profile_scope'] = 'all_profiles' if allow_other_profiles else 'active_profile'
+        by_source_out.append(entry_out)
 
     scan_ms = int((time.monotonic() - t0) * 1000)
     return {

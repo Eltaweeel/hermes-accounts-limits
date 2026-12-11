@@ -388,6 +388,95 @@ class UsageAnalyticsTests(unittest.TestCase):
             self.assertEqual(inv_doc['analytics']['unpriced_models'], [])
             self.assertEqual(inv_doc['pool_config']['ratios']['openai-codex'], [80, 20])
 
+    def test_full_edition_profile_isolation_and_strict_bool(self):
+        def _seed_db(path: Path, model: str, tokens: int) -> None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            ts = (datetime.now(timezone.utc) - timedelta(hours=1)).timestamp()
+            con = sqlite3.connect(path)
+            con.execute(
+                '''CREATE TABLE session_model_usage (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT, model TEXT, first_seen REAL, last_seen REAL,
+                    input_tokens INTEGER, output_tokens INTEGER,
+                    cache_read_tokens INTEGER, cache_write_tokens INTEGER,
+                    reasoning_tokens INTEGER, estimated_cost_usd REAL, call_count INTEGER
+                )'''
+            )
+            con.execute(
+                'INSERT INTO session_model_usage (session_id, model, first_seen, last_seen, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, estimated_cost_usd, call_count) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+                ('s1', model, ts, ts + 5, tokens, 0, 0, 0, 0, 0.0, 1),
+            )
+            con.commit()
+            con.close()
+
+        def _make_client(home: Path, user_home: Path) -> TestClient:
+            ctrl = API.AccountController(home=home)
+            ctrl.agy.live_home = user_home
+            app = FastAPI()
+            app.include_router(API.create_router(ctrl))
+            return TestClient(app)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            root_home = root / '.hermes'
+            prof_a = root_home / 'profiles' / 'A'
+            prof_b = root_home / 'profiles' / 'B'
+            user_home = root / 'user'
+            user_home.mkdir()
+            for h in (root_home, prof_a, prof_b):
+                h.mkdir(parents=True, exist_ok=True)
+                _seed_hermes_home(h)
+            _seed_db(root_home / 'state.db', 'gpt-5.4', 1000)
+            _seed_db(prof_a / 'state.db', 'gpt-5.4', 2000)
+            _seed_db(prof_b / 'state.db', 'gpt-5.4', 4000)
+
+            headers = {'origin': 'http://testserver'}
+            c_root = _make_client(root_home, user_home)
+            c_a = _make_client(prof_a, user_home)
+
+            # Default: active profile only
+            cfg_root = c_root.get('/analytics/config').json()
+            self.assertIs(cfg_root['config']['include_other_profiles'], False)
+            self.assertEqual(cfg_root['sources']['hermes']['paths_count'], 1)
+            self.assertEqual(cfg_root['sources']['hermes']['profile_scope'], 'active_profile')
+            sum_root = c_root.get('/analytics/summary?window=30d&tz=UTC').json()
+            self.assertEqual(sum_root['totals']['total_tokens'], 1000)
+            h_src = next(s for s in sum_root['by_source'] if s['id'] == 'hermes')
+            self.assertEqual(h_src['profile_scope'], 'active_profile')
+            self.assertEqual(h_src['paths_count'], 1)
+
+            # Named profile A is isolated from root and B by default
+            sum_a = c_a.get('/analytics/summary?window=30d&tz=UTC').json()
+            self.assertEqual(sum_a['totals']['total_tokens'], 2000)
+
+            # Reject non-booleans (including explicit null) with HTTP 422
+            for bad in (None, 'true', 'false', 1, 0, ['true'], {}):
+                r_bad = c_root.post('/analytics/config', json={'include_other_profiles': bad}, headers=headers)
+                self.assertEqual(r_bad.status_code, 422, f'expected 422 for {bad!r}')
+
+            # Explicit boolean True enables cross-profile analytics on root only (profile A stays isolated)
+            r_on = c_root.post('/analytics/config', json={'include_other_profiles': True}, headers=headers)
+            self.assertEqual(r_on.status_code, 200, r_on.text)
+            self.assertIs(r_on.json()['config']['include_other_profiles'], True)
+            self.assertEqual(r_on.json()['sources']['hermes']['paths_count'], 3)
+            self.assertEqual(r_on.json()['sources']['hermes']['profile_scope'], 'all_profiles')
+            self.assertEqual(c_root.get('/analytics/summary?window=30d&tz=UTC').json()['totals']['total_tokens'], 7000)
+            self.assertEqual(c_a.get('/analytics/summary?window=30d&tz=UTC').json()['totals']['total_tokens'], 2000)
+
+            # Partial POST preserves True; explicit null while enabled returns 422
+            self.assertEqual(c_root.post('/analytics/config', json={'include_other_profiles': None}, headers=headers).status_code, 422)
+            r_part = c_root.post('/analytics/config', json={'retention_days': 60}, headers=headers)
+            self.assertEqual(r_part.status_code, 200)
+            self.assertIs(r_part.json()['config']['include_other_profiles'], True)
+
+            # Immediate opt-out purges cached sibling DBs without needing refresh=true
+            r_off = c_root.post('/analytics/config', json={'include_other_profiles': False}, headers=headers)
+            self.assertEqual(r_off.status_code, 200)
+            self.assertEqual(r_off.json()['sources']['hermes']['paths_count'], 1)
+            self.assertEqual(c_root.get('/analytics/summary?window=30d&tz=UTC').json()['totals']['total_tokens'], 1000)
+            cache_doc = json.loads(UA.usage_cache_path(root_home).read_text(encoding='utf-8'))
+            self.assertEqual(list(cache_doc['files'].keys()), [f'hermes::{(root_home / "state.db").resolve()}'])
+
 
 if __name__ == '__main__':
     unittest.main()

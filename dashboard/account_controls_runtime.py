@@ -404,7 +404,84 @@ def _next_slot_letter(used: set[str]) -> str:
     return key
 
 
-def dedupe_codex_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
+# ---------------------------------------------------------------------------
+# Codex CLI slot anchors: tie each slot letter to one real account everywhere
+# ---------------------------------------------------------------------------
+
+_CLI_PRINCIPAL_CACHE: dict[str, tuple[int, tuple[str, str] | None]] = {}
+
+
+def codex_cli_slot_homes(home: Path | str | None = None) -> dict[str, Path]:
+    """Return {slot_letter: CODEX_HOME} for the native Codex CLI slots.
+
+    Matches the delegation resolver layout: slot A is ``~/.codex`` (or
+    ``HERMES_CODEX_CLI_A_HOME``); every other slot lives under
+    ``<hermes_home>/account-controls/codex-cli/<LETTER>`` (``B`` may be
+    overridden with ``HERMES_CODEX_CLI_B_HOME``).
+    """
+    homes: dict[str, Path] = {}
+    base = controls_dir(home) / 'codex-cli'
+    try:
+        children = sorted(base.iterdir()) if base.is_dir() else []
+    except OSError:
+        children = []
+    for child in children:
+        name = child.name
+        if len(name) == 1 and 'A' <= name <= 'Z' and child.is_dir():
+            homes[name] = child
+    homes['A'] = Path(os.environ.get('HERMES_CODEX_CLI_A_HOME') or str(Path.home() / '.codex'))
+    homes['B'] = Path(os.environ.get('HERMES_CODEX_CLI_B_HOME') or str(base / 'B'))
+    return homes
+
+
+def codex_cli_slot_principals(
+    home: Path | str | None = None,
+    homes: dict[str, Path | str] | None = None,
+) -> dict[str, tuple[str, str]]:
+    """Map Codex CLI slot letter -> JWT principal (account id, sub).
+
+    Only the non-secret principal claims are decoded; tokens are never stored,
+    logged or returned. Results are cached per auth.json mtime. Slots that share
+    a principal are dropped as ambiguous. Disable with
+    ``HERMES_ACCOUNT_CLI_ANCHORS=0``.
+    """
+    if os.environ.get('HERMES_ACCOUNT_CLI_ANCHORS', '').strip().lower() in ('0', 'false', 'off', 'no'):
+        return {}
+    slot_homes = homes if homes is not None else codex_cli_slot_homes(home)
+    found: dict[str, tuple[str, str]] = {}
+    for letter, slot_home in slot_homes.items():
+        auth_path = Path(slot_home) / 'auth.json'
+        try:
+            mtime = auth_path.stat().st_mtime_ns
+        except OSError:
+            continue
+        cache_key = str(auth_path)
+        cached = _CLI_PRINCIPAL_CACHE.get(cache_key)
+        if cached is not None and cached[0] == mtime:
+            principal = cached[1]
+        else:
+            principal = None
+            try:
+                data = json.loads(auth_path.read_text(encoding='utf-8'))
+                tokens = data.get('tokens') if isinstance(data, dict) else None
+                token = tokens.get('access_token') if isinstance(tokens, dict) else None
+                if isinstance(token, str) and token:
+                    principal = codex_principal({'access_token': token})
+            except Exception:
+                principal = None
+            _CLI_PRINCIPAL_CACHE[cache_key] = (mtime, principal)
+        if principal is not None:
+            found[str(letter).upper()] = principal
+    counts: dict[tuple[str, str], int] = {}
+    for principal in found.values():
+        counts[principal] = counts.get(principal, 0) + 1
+    return {k: p for k, p in found.items() if counts[p] == 1}
+
+
+def dedupe_codex_rows(
+    rows: list[dict[str, Any]],
+    slot_anchors: dict[str, tuple[str, str]] | None = None,
+) -> dict[str, Any]:
     """Group openai-codex pool rows by JWT principal without modifying auth.json.
 
     Returns:
@@ -491,7 +568,28 @@ def dedupe_codex_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
         ordered_bucket = sorted(bucket, key=_rank)
         bucket_winners.append((ordered_bucket[0], ordered_bucket))
 
-    # Sort unmapped buckets deterministically by (added_at, id) so slot letters A/B/C...
+    # Anchor letters to the native Codex CLI slots (delegation relay/resolver) so
+    # "Slot B" names the same real account in the dashboard, chat pins and
+    # delegated jobs. Explicit label maps win; anchors claim only free letters.
+    if slot_anchors is None:
+        try:
+            slot_anchors = codex_cli_slot_principals()
+        except Exception:
+            slot_anchors = {}
+    anchor_by_principal: dict[tuple[str, str], str] = {}
+    for anchor_key, anchor_principal in (slot_anchors or {}).items():
+        if anchor_key not in used_keys and anchor_principal not in anchor_by_principal:
+            anchor_by_principal[anchor_principal] = anchor_key
+    anchored_present: dict[tuple[str, str], str] = {}
+    for winner, _bucket in bucket_winners:
+        if str(winner.get('label') or '').strip() in effective_known:
+            continue
+        principal = codex_principal(winner)
+        if principal is not None and principal in anchor_by_principal:
+            anchored_present[principal] = anchor_by_principal[principal]
+            used_keys.add(anchor_by_principal[principal])
+
+    # Sort remaining buckets deterministically by (added_at, id) so slot letters A/B/C...
     # stay stable across priority changes.
     def _slot_order(item: tuple[dict[str, Any], list[dict[str, Any]]]) -> tuple[int, str, str]:
         w = item[0]
@@ -502,12 +600,18 @@ def dedupe_codex_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
 
     for winner, ordered_bucket in sorted(bucket_winners, key=_slot_order):
         label = str(winner.get('label') or '').strip()
+        winner_principal = codex_principal(winner)
         if label in effective_known:
             key = effective_known[label]
+            slot_source = 'label_map'
+        elif winner_principal is not None and winner_principal in anchored_present:
+            key = anchored_present[winner_principal]
+            slot_source = 'codex_cli'
         else:
             key = _next_slot_letter(used_keys)
+            slot_source = 'stable_order'
 
-        principal = codex_principal(winner)
+        principal = winner_principal
         if principal is not None:
             principal_to_key[principal] = key
 
@@ -530,6 +634,7 @@ def dedupe_codex_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
             'row': winner,
             'duplicate_ids': dup_ids,
             'principal': principal,
+            'slot_source': slot_source,
         })
 
     canonical.sort(key=lambda item: (int(item['row'].get('priority', 0) or 0), item['key']))
