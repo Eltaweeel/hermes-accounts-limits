@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool, model_validator
 
 PLUGIN_VERSION = '5.0.0'
 EDITION = 'catalog'
@@ -384,11 +384,23 @@ class StrategyBody(BaseModel):
 class AnalyticsConfigBody(BaseModel):
     retention_days: int | str | None = None
     enabled_sources: dict[str, bool] | None = None
+    include_other_profiles: StrictBool | None = None
     custom_pricing: dict[str, dict[str, float]] | None = None
     model_aliases: dict[str, str] | None = None
     model_filter: dict[str, Any] | None = None
     model_filter_mode: str | None = None
     model_filter_list: list[str] | None = None
+
+    @model_validator(mode='after')
+    def _reject_null_include_other_profiles(self) -> AnalyticsConfigBody:
+        if 'include_other_profiles' in self.model_fields_set and self.include_other_profiles is None:
+            raise ValueError('include_other_profiles must be a boolean')
+        return self
+
+
+PoolRatioBody.model_rebuild()
+StrategyBody.model_rebuild()
+AnalyticsConfigBody.model_rebuild()
 
 
 @router.get('/status')
@@ -452,13 +464,35 @@ async def get_analytics_summary(
     )
 
 
+def _build_source_metadata(ua: Any, home: Path, cfg: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    allow_other = cfg.get('include_other_profiles') is True
+    locs = ua.discover_source_locations(home, include_other_profiles=allow_other)
+    out: dict[str, dict[str, Any]] = {}
+    for sid, meta in ua.SOURCE_META.items():
+        loc = locs[sid]
+        entry: dict[str, Any] = {
+            'id': sid,
+            'label': meta['label'],
+            'kind': meta['kind'],
+            'installed': bool(loc['installed']),
+            'enabled': bool(cfg['enabled_sources'].get(sid, True)),
+            'paths_count': len(loc['paths']),
+        }
+        if sid == 'hermes':
+            entry['profile_scope'] = 'all_profiles' if allow_other else 'active_profile'
+        out[sid] = entry
+    return out
+
+
 @router.get('/analytics/config')
 async def get_analytics_config() -> dict[str, Any]:
     home = _hermes_home()
     ua = _load_analytics()
     cfg = await asyncio.to_thread(ua.read_analytics_config, home)
+    sources = await asyncio.to_thread(_build_source_metadata, ua, home, cfg)
     return {
         'config': cfg,
+        'sources': sources,
         'default_pricing': ua.DEFAULT_MODEL_PRICING,
         'all_sources': list(ua.ALL_SOURCE_KEYS),
     }
@@ -478,7 +512,8 @@ async def post_analytics_config(body: AnalyticsConfigBody) -> dict[str, Any]:
         updated = await asyncio.to_thread(ua.write_analytics_config, home, patch_data)
     except ValueError as err:
         raise HTTPException(status_code=422, detail=str(err)) from None
-    return {'ok': True, 'config': updated}
+    sources = await asyncio.to_thread(_build_source_metadata, ua, home, updated)
+    return {'ok': True, 'config': updated, 'sources': sources}
 
 
 @router.get('/inventory')

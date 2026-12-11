@@ -289,11 +289,22 @@ function AnalyticsSettings({ configData, onSave, pending }) {
   const [priceOut, setPriceOut] = useState('10.00');
 
   const enabled = cfg.enabled_sources ?? {};
+  const includeOtherProfiles = cfg.include_other_profiles === true;
   const aliases = cfg.model_aliases ?? {};
   const pricing = cfg.custom_pricing ?? {};
 
   return jsxs('div', { className: 'alc-card', children: [
     jsx('h3', { className: 'alc-card-title', style: { marginBottom: 10 }, children: 'Analytics Settings' }),
+    jsxs('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center', marginBottom: 12 }, children: [
+      jsx('span', { children: 'Hermes profile scope:' }),
+      jsx('button', {
+        type: 'button',
+        disabled: pending,
+        className: `alc-btn ${includeOtherProfiles ? 'alc-on' : ''}`,
+        onClick: () => onSave({ include_other_profiles: !includeOtherProfiles }),
+        children: includeOtherProfiles ? 'Include other profiles (on)' : 'Active profile only (default)',
+      }),
+    ] }),
     jsxs('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center', marginBottom: 12 }, children: [
       jsx('span', { children: 'Retention (days, 0 = unlimited):' }),
       jsx('input', { type: 'number', min: 0, max: 3650, className: 'alc-input', style: { width: 84 }, value: retention, onChange: e => setRetention(e.target.value) }),

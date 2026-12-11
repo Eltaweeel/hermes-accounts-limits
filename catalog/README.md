@@ -16,7 +16,7 @@ This catalog edition (`subdir: catalog`) uses **public Hermes plugin surfaces on
   - Switch pool routing strategies (`fill_first`, `round_robin`, `least_used`, `random`) through Hermes's public `hermes_cli.config.set_config_value` API.
   - Configure **per-provider weighted pool ratios** with one-click presets (`50/50`, `60/40`, `70/30`, `80/20`, `90/10`) or any custom `5–95%` integer primary/secondary split summing to `100`, complete with a deterministic interleaved slot schedule preview.
 - **90-Day Cost, Token & Cache Analytics (`Cost & Tokens (90d)` tab):**
-  - Local read-only usage analytics across **Hermes Agent** (all profiles' `state.db`), **Codex CLI**, **Claude Code**, **OpenCode**, **Pi Agent**, **Grok Build**, and **Antigravity**.
+  - Local read-only usage analytics across **Hermes Agent** (active profile's `state.db` by default; other profiles opt-in), **Codex CLI**, **Claude Code**, **OpenCode**, **Pi Agent**, **Grok Build**, and **Antigravity**.
   - `24h` (hourly), `7d`, `30d`, and `90d` (daily) DST-safe IANA timezone bar charts with `Cost (USD)` and `Tokens` views.
   - Prompt cache hit-rate KPIs, API-equivalent USD cost estimation, interactive source filter cards, and per-model breakdown table.
   - Built-in **Pricing & Filters** panel: configurable local retention cache (default `92 days`, up to `unlimited`), per-source toggles, custom per-model USD/1M token pricing overrides, `Map to` model alias rules, and include/exclude model filters.
@@ -38,7 +38,7 @@ This catalog edition (`subdir: catalog`) uses **public Hermes plugin surfaces on
 - **No core overrides (Rule 9):** Registers no agent tools, hooks, middleware, or runtime patches to Hermes core.
 - **No direct credential access (Rule 11):** Never reads `.env`, `auth.json`, browser profiles, keychains, or vendor CLI login tokens directly. Account metadata and live usage windows come exclusively through Hermes's public `agent.credential_pool.read_credential_pool` and `agent.account_usage.fetch_account_usage(..., read_only=True)` APIs, with all secret/token fields stripped before returning responses.
 - **Read-only local usage files scanned for 90-day analytics:** Numeric token/model usage counters only (never prompts, message text, or credentials) from:
-  - Hermes SQLite `state.db` (`session_model_usage` and `sessions` numeric columns, across `$HERMES_HOME` and `$HERMES_HOME/profiles/*`)
+  - Hermes SQLite `state.db` (`session_model_usage` and `sessions` numeric columns; active profile `$HERMES_HOME/state.db` only by default, with sibling/root profiles opt-in via `include_other_profiles`)
   - Codex CLI transcripts (`$CODEX_HOME/sessions/**/*.jsonl` or `~/.codex/sessions/**/*.jsonl`)
   - Claude Code transcripts (`$CLAUDE_CONFIG_DIR/projects/**/*.jsonl` or `~/.claude/projects/**/*.jsonl`)
   - OpenCode, Pi Agent, Grok Build, and Antigravity local usage logs when present on the machine
