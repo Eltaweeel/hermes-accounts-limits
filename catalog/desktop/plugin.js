@@ -131,7 +131,7 @@ function PoolRatioEditor({ provider, ratio, onSave, pending }) {
   return jsxs('div', { style: { marginTop: 10, paddingTop: 10, borderTop: '1px solid color-mix(in srgb,var(--border) 60%,transparent)' }, children: [
     jsxs('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 }, children: [
       jsxs('div', { children: [
-        jsx('strong', { children: 'Weighted Pool Ratio' }),
+        jsx('strong', { children: 'Weighted ratio preview (not enforced)' }),
         jsx('span', { className: 'alc-faint', style: { marginLeft: 8 }, children: `Primary ${curP}% / Secondary ${curS}%` }),
       ] }),
       jsxs('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }, children: [
@@ -185,7 +185,7 @@ function LimitsTab({ ctx, scope }) {
   const ratioMut = useMutation({
     mutationFn: body => ctx.rest.post(`${API_BASE}/pool/ratio`, body),
     onSuccess: res => {
-      setBanner(`Saved ${res.provider} weighted pool ratio: ${res.pool_ratio?.label ?? ''}`);
+      setBanner(`Saved ${res.provider} ratio preview: ${res.pool_ratio?.label ?? ''}`);
       qc.invalidateQueries({ queryKey: ['accounts-limits', 'status', scope] });
     },
     onError: err => setBanner(`Failed to save ratio: ${err?.message ?? 'error'}`),
@@ -240,6 +240,7 @@ function LimitsTab({ ctx, scope }) {
             children: STRATEGY_LABELS[s] ?? s,
           }, s)) }),
         ] }),
+        u?.windows?.length && p.account_count > 1 ? jsx('div', { className: 'alc-faint', children: 'Provider snapshot · not per-account usage' }) : null,
         u?.windows?.length ? jsxs('div', { style: { marginBottom: 10 }, children: u.windows.map((w, idx) => {
           const used = Number(w.used_percent ?? 0);
           const rem = w.remaining_percent != null ? `${Number(w.remaining_percent).toFixed(0)}% left` : `${used.toFixed(0)}% used`;
@@ -258,7 +259,7 @@ function LimitsTab({ ctx, scope }) {
           return jsxs('div', { className: 'alc-row', children: [
             jsxs('div', { children: [
               jsx('strong', { children: acc.label || acc.id }),
-              jsx('span', { className: 'alc-faint', style: { marginLeft: 8 }, children: `#${idx + 1} · ${acc.auth_type || 'account'} · ${acc.request_count ?? 0} reqs` }),
+              jsx('span', { className: 'alc-faint', style: { marginLeft: 8 }, children: `Pool position ${idx + 1} · ${acc.auth_type || 'account'} · ${acc.request_count ?? 0} reqs` }),
             ] }),
             jsx('span', { className: `alc-pill ${cls}`, children: st }),
           ] }, acc.id || idx);
@@ -504,7 +505,7 @@ function AccountsLimitsPage({ ctx }) {
     jsxs('div', { className: 'alc-header', children: [
       jsxs('div', { children: [
         jsx('h1', { className: 'alc-title', children: 'Accounts & Limits' }),
-        jsx('p', { className: 'alc-sub', children: 'Live subscription limits, configurable weighted pool ratios, and 90-day cost & token analytics.' }),
+        jsx('p', { className: 'alc-sub', children: 'Live subscription limits, weighted ratio previews, and 90-day cost & token analytics.' }),
       ] }),
       jsxs('div', { className: 'alc-tabs', children: [
         jsx('button', { type: 'button', className: `alc-tab ${tab === 'limits' ? 'alc-on' : ''}`, onClick: () => setTab('limits'), children: 'Limits & Routing' }),

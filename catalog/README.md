@@ -4,7 +4,7 @@
 
 ![Accounts & Limits Banner](../docs/banner.png)
 
-Unified multi-provider account inventory, **live subscription limits**, **user-configurable weighted pool ratios**, and **90-day cost, token & prompt-cache analytics** for **Hermes Desktop** and **Hermes Agent**.
+Unified multi-provider account inventory, **live subscription limits**, **weighted ratio previews**, and **90-day cost, token & prompt-cache analytics** for **Hermes Desktop** and **Hermes Agent**.
 
 ## What's Included in the Catalog Edition
 
@@ -12,9 +12,10 @@ This catalog edition (`subdir: catalog`) uses **public Hermes plugin surfaces on
 
 - **Limits & Routing (`Limits & Routing` tab):**
   - Automatically discovers every linked provider and pooled account in the active Hermes profile via `agent.credential_pool.read_credential_pool` (account labels, status badges, priority, and request counts only — tokens and secrets are stripped).
+  - Account labels follow the public credential entry, not its current pool position. Unlabelled entries use their stable row ID when available. This edition does not inspect native CLI logins or infer A/B aliases. Limits are provider snapshots, not proof of which account handled a request.
   - Displays live subscription allowance windows (5-hour & weekly progress bars + reset countdowns) via Hermes's public `agent.account_usage.fetch_account_usage(..., read_only=True)` API.
   - Switch pool routing strategies (`fill_first`, `round_robin`, `least_used`, `random`) through Hermes's public `hermes_cli.config.set_config_value` API.
-  - Configure **per-provider weighted pool ratios** with one-click presets (`50/50`, `60/40`, `70/30`, `80/20`, `90/10`) or any custom `5–95%` integer primary/secondary split summing to `100`, complete with a deterministic interleaved slot schedule preview.
+  - Configure **per-provider weighted pool ratios** with one-click presets (`50/50`, `60/40`, `70/30`, `80/20`, `90/10`) or any custom `5–95%` integer primary/secondary split summing to `100`, complete with a deterministic interleaved slot schedule preview. Saved ratios are previews only; they do not enforce weighted routing in Hermes.
 - **90-Day Cost, Token & Cache Analytics (`Cost & Tokens (90d)` tab):**
   - Local read-only usage analytics across **Hermes Agent** (active profile's `state.db` by default; other profiles opt-in), **Codex CLI**, **Claude Code**, **OpenCode**, **Pi Agent**, **Grok Build**, and **Antigravity**.
   - `24h` (hourly), `7d`, `30d`, and `90d` (daily) DST-safe IANA timezone bar charts with `Cost (USD)` and `Tokens` views.

@@ -90,6 +90,17 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual({kw['api_key'] for kw in codex},{'SECRET_A','SECRET_B'})
         self.assertTrue(all(kw['read_only'] for kw in codex))
         self.assertNotIn('SECRET',json.dumps(first))
+    def test_slot_remap_drops_cached_usage(self):
+        from unittest.mock import patch
+        seen = []
+        self.controller.fetch_usage = lambda provider, **kw: seen.append(kw['api_key'])
+        self.assertEqual(self.controller.usage('A')['accounts'][0]['label'], 'acct-primary')
+        with patch.dict(os.environ, {'HERMES_ACCOUNT_SLOT_MAP': '{"acct-primary":"B","acct-secondary":"A"}'}):
+            moved = self.controller.usage('A', refresh=True)['accounts'][0]
+            self.assertEqual(moved['label'], 'acct-secondary')
+            self.assertFalse(moved['refresh_coalesced'])
+            self.assertEqual(seen, ['SECRET_A', 'SECRET_B'])
+
     def test_targeted_refresh_coalesces_and_keeps_other_accounts(self):
         from types import SimpleNamespace
         calls=[]
