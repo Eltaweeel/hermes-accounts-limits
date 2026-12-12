@@ -200,7 +200,7 @@ def write_pool_ratio(home: Path, provider: str, ratio: Any) -> dict[str, Any]:
 
 def _sanitize_row(row: Any, index: int) -> dict[str, Any]:
     if not isinstance(row, dict):
-        return {'id': f'slot-{index}', 'label': f'Account {index + 1}', 'priority': index}
+        return {'id': f'slot-{index}', 'label': 'Unlabelled account', 'priority': index}
     clean: dict[str, Any] = {}
     for field in _SAFE_ROW_FIELDS:
         if field in row:
@@ -211,7 +211,7 @@ def _sanitize_row(row: Any, index: int) -> dict[str, Any]:
     if not clean.get('id'):
         clean['id'] = f'slot-{index}'
     if not clean.get('label'):
-        clean['label'] = f'Account {index + 1}'
+        clean['label'] = f"Account {clean['id']}" if row.get('id') else 'Unlabelled account'
     return clean
 
 

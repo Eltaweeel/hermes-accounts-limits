@@ -781,11 +781,12 @@ class AccountController:
             def generation(items):
                 return hashlib.sha256(
                     json.dumps(
-                        sorted([(r.get('id'), r.get('label'), r.get('access_token')) for r in items], key=lambda r: str(r[0]))
+                        sorted((item['key'], item['row'].get('id'), item['row'].get('label'),
+                                item['row'].get('access_token')) for item in items)
                     ).encode()
                 ).hexdigest()
 
-            fingerprint = generation(expected)
+            fingerprint = generation(expected_items)
             cache = self._usage_cache or {}
             # Keep independently fetched accounts; invalidate Codex entries on any
             # credential/label change without discarding an unrelated Claude entry.
@@ -894,7 +895,7 @@ class AccountController:
                 delivered.update(cache_age_seconds=0, refresh_coalesced=False)
                 output.append(delivered)
             _, _, latest = self._read()
-            latest_expected = [item['row'] for item in rt.dedupe_codex_rows(latest)['canonical']]
+            latest_expected = rt.dedupe_codex_rows(latest)['canonical']
             if generation(latest_expected) != fingerprint:
                 raise ControlError(409, 'Accounts changed during usage fetch; refresh again.')
             self._usage_cache = {'fingerprint': fingerprint, 'entries': entries}
@@ -1253,7 +1254,8 @@ class AccountController:
                 mode = _mode_name_for(strategy, keys[0])
         revision = hashlib.sha256(
             json.dumps(
-                {'strategy': strategy, 'order': [(r.get('id'), r.get('label'), r.get('priority', 0)) for r in ordered_all]},
+                {'strategy': strategy, 'slots': deduped['id_to_key'],
+                 'order': [(r.get('id'), r.get('label'), r.get('priority', 0)) for r in ordered_all]},
                 sort_keys=True,
             ).encode()
         ).hexdigest()
@@ -1320,20 +1322,40 @@ class AccountController:
             'effect': EFFECT,
         }
 
+    def _binding_view(self, rt, rows):
+        # Project saved IDs onto today's letters without rewriting any chat settings.
+        store = rt.read_session_bindings(self.home)
+        provider = 'openai-codex'
+        keys = rt.dedupe_codex_rows(rows)['id_to_key']
+        for sid, entry in store['bindings'].items():
+            if not isinstance(entry, dict):
+                continue
+            pins, ids = entry.get('providers'), entry.get('provider_ids')
+            if not isinstance(pins, dict) or not pins.get(provider):
+                continue
+            if isinstance(ids, dict) and isinstance(ids.get(provider), str):
+                pins[provider] = keys.get(ids[provider], pins[provider])
+            # Old observations cannot be re-attributed from a display label.
+            runtime = store['runtime'].get(sid)
+            observed = runtime.get(provider) if isinstance(runtime, dict) else None
+            if isinstance(observed, dict) and observed.get('pinned') != pins[provider]:
+                runtime.pop(provider, None)
+        return store
+
     def accounts_catalog(self):
         self._check_scope()
         rt = _load_runtime_module()
         try:
-            config, _, _ = self._read()
+            config, _, rows = self._read()
         except ControlError:
-            config = {}
+            config, rows = {}, []
         providers = rt.discover_all_providers(
             self.home,
             agy_accounts_obj=self.agy,
             default_claude_dir=self.default_claude_dir,
             config=config,
         )
-        store = rt.read_session_bindings(self.home)
+        store = self._binding_view(rt, rows)
         pool_config = rt.read_pool_config(self.home)
         codex_ratio = pool_config['ratios'].get('openai-codex', list(rt.DEFAULT_WEIGHTED_RATIO))
         return {
@@ -1352,7 +1374,8 @@ class AccountController:
     def get_session_bindings(self, session_id=None, stored_session_id=None):
         self._check_scope()
         rt = _load_runtime_module()
-        store = rt.read_session_bindings(self.home)
+        _, _, rows = self._read()
+        store = self._binding_view(rt, rows)
         result = {
             'api_version': 4,
             'profile': self._profile_name(),

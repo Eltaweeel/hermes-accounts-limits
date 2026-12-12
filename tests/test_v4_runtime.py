@@ -231,6 +231,17 @@ class V4RuntimeTests(unittest.TestCase):
         self.assertEqual(c1.id, "acct01")
         self.assertEqual(c2.id, "acct02")
 
+        # A legacy pin recorded the old letter, but the ID is authoritative.
+        self.rt.set_session_binding(self.hermes_home, session_id='moved', provider='openai-codex',
+                                    account='A', account_id='acct02')
+        plugin_init._SESSION_OVERRIDE.ids = ['moved']
+        try:
+            self.assertEqual(getattr(pool.select(), 'id', None), 'acct02')
+        finally:
+            plugin_init._SESSION_OVERRIDE.ids = None
+        selected = self.rt.read_session_bindings(self.hermes_home)['runtime']['moved']['openai-codex']
+        self.assertEqual((selected['pinned'], selected['active']), ('B', 'B'))
+
         # Put canonical Account A into exhausted cooldown while duplicate shadow row dup001
         # remains 'ok' -> Chat 1 MUST skip the duplicate shadow row and auto-fail over to B!
         for entry in pool._entries:
@@ -418,6 +429,31 @@ class V4RuntimeTests(unittest.TestCase):
         )
         mtime2 = sb_path.stat().st_mtime_ns
         self.assertEqual(mtime1, mtime2)
+
+    def test_existing_id_pin_tracks_slot_not_old_letter(self):
+        self._write_codex_env(include_duplicate=False)
+        ctrl = self.api.AccountController(self.hermes_home, require_default=False)
+        self.rt.set_session_binding(self.hermes_home, session_id='chat', provider='openai-codex',
+                                    account='A', account_id='acct02')
+        self.rt.record_session_runtime(self.hermes_home, session_ids=['chat'], provider='openai-codex',
+                                       pinned='A', active='A', active_label='acct-secondary', failed_over=False)
+        path = self.hermes_home / 'account-controls' / 'session-bindings.json'
+        before = path.read_bytes()
+        for view in (ctrl.get_session_bindings(session_id='chat'), ctrl.accounts_catalog()):
+            self.assertEqual(view['bindings']['chat']['providers']['openai-codex'], 'B')
+            self.assertNotIn('openai-codex', view['runtime'].get('chat', {}))
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_slot_change_invalidates_routing_revision(self):
+        from unittest.mock import patch
+        self._write_codex_env(include_duplicate=False)
+        ctrl = self.api.AccountController(self.hermes_home, require_default=False)
+        previous = ctrl.status()['revision']
+        with patch.dict(os.environ, {'HERMES_ACCOUNT_SLOT_MAP': '{"acct-primary":"B","acct-secondary":"A"}'}):
+            self.assertNotEqual(ctrl.status()['revision'], previous)
+            with self.assertRaises(self.api.ControlError) as err:
+                ctrl.apply_mode('a_first', previous)
+            self.assertEqual(err.exception.status, 409)
 
     def test_v42_portable_file_lock_and_canonical_runtime_module(self) -> None:
         lock_target = self.hermes_home / "account-controls" / "lock-test.json"

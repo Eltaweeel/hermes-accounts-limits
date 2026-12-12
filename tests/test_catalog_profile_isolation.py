@@ -117,6 +117,14 @@ class CatalogProfileIsolationTests(unittest.TestCase):
     def _use_profile(self, home: Path) -> None:
         os.environ['HERMES_HOME'] = str(home)
 
+    def test_unlabelled_pool_identity_does_not_follow_priority(self):
+        first = self.api._sanitize_row({'id': 'row-1', 'priority': 0}, 0)
+        moved = self.api._sanitize_row({'id': 'row-1', 'priority': 1}, 1)
+        other = self.api._sanitize_row({'id': 'row-2', 'priority': 0}, 0)
+        self.assertEqual(first['label'], moved['label'])
+        self.assertNotEqual(first['label'], other['label'])
+        self.assertEqual(self.api._sanitize_row({'label': 'Work', 'id': 'row-2'}, 1)['label'], 'Work')
+
     def test_explicit_boolean_true_only(self) -> None:
         self.assertIs(self.ua.default_analytics_config()['include_other_profiles'], False)
 

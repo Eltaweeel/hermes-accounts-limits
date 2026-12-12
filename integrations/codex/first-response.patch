@@ -1,0 +1,265 @@
+--- a/relay.mjs
++++ b/relay.mjs
+@@ -73,4 +73,14 @@
+  *                           and result.json gets status "timeout". Codex has no timeout
+  *                           flag of its own, so the watchdog is relay-only.
++ *   --first-response-timeout <dur>
++ *                           First-response watchdog (default: 90s; 180s at --effort high;
++ *                           300s at xhigh/max; env HERMES_CODEX_FIRST_RESPONSE_TIMEOUT;
++ *                           0/off disables). If Codex emits nothing beyond thread.started /
++ *                           turn.started or reconnect notices after turn start, the relay
++ *                           stops the turn and retries once (except --resume-last) on
++ *                           the same slot; a second stall fails over to the other slot via
++ *                           the account resolver (auto-resolved, non-resume runs only).
++ *                           Stalls never set a usage cooldown. result.json records them in
++ *                           firstResponseStalls.
+  *   --out-dir <dir>         Where to write run artifacts (default: a fresh dir under
+  *                           the system temp dir, so the repo under review stays clean).
+@@ -79,4 +89,5 @@
+  *                           CODEX_HOME is already set in the environment.
+  *   --exclude-account <A|B> Exclude a slot when resolving automatically (used for failover).
++ *   --no-failover           Never switch accounts. Same-account stall retry remains enabled.
+  *   -h, --help              Show this help.
+  *
+@@ -199,4 +210,5 @@
+     excludeAccount: null,
+     noFailover: false,
++    firstResponseTimeout: null,
+   };
+   for (let i = 0; i < argv.length; i += 1) {
+@@ -236,4 +248,5 @@
+       case "--exclude-account": opts.excludeAccount = next().trim().toUpperCase(); break;
+       case "--no-failover": opts.noFailover = true; break;
++      case "--first-response-timeout": opts.firstResponseTimeout = next().trim().toLowerCase(); break;
+       default:
+         fail(`unknown option: ${arg}`);
+@@ -241,4 +254,7 @@
+   }
+   applyFleetLane(opts, flagged);
++  if (opts.firstResponseTimeout !== null && !FIRST_RESPONSE_OFF.has(opts.firstResponseTimeout) && parseDuration(opts.firstResponseTimeout) === null) {
++    fail(`invalid --first-response-timeout "${opts.firstResponseTimeout}" (expected a duration like 90s or 3m, or 0/off)`);
++  }
+   if (!SANDBOX_MODES.has(opts.sandbox)) {
+     fail(`invalid --sandbox "${opts.sandbox}" (expected: ${[...SANDBOX_MODES].join(", ")})`);
+@@ -300,4 +316,20 @@
+   }
+   return opts;
++}
++
++const FIRST_RESPONSE_OFF = new Set(["0", "off", "none", "false"]);
++const FIRST_RESPONSE_EFFORT_DEFAULTS = { high: "180s", xhigh: "300s", max: "300s" };
++
++// Milliseconds Codex may stay silent (no event beyond thread/turn started) before the
++// relay treats the turn as stalled; null disables the first-response watchdog.
++function firstResponseMs(opts) {
++  const effortDefault = FIRST_RESPONSE_EFFORT_DEFAULTS[String(opts.effort || "").toLowerCase()] || "90s";
++  const envRaw = (process.env.HERMES_CODEX_FIRST_RESPONSE_TIMEOUT || "").trim().toLowerCase();
++  const raw = opts.firstResponseTimeout ?? (envRaw || effortDefault);
++  if (FIRST_RESPONSE_OFF.has(raw)) return null;
++  const ms = parseDuration(raw);
++  if (ms !== null) return ms;
++  process.stderr.write(`relay: ignoring invalid HERMES_CODEX_FIRST_RESPONSE_TIMEOUT "${raw}"; using ${effortDefault}\n`);
++  return parseDuration(effortDefault);
+ }
+
+@@ -708,5 +740,5 @@
+       codexHome: accountInfo?.codexHome ?? null,
+       ...(accountInfo?.warning ? { accountWarning: accountInfo.warning } : {}),
+-      ...(failoverInfo ? { failoverFromSlot: failoverInfo.fromSlot, failoverAttempts: failoverInfo.attempts } : {}),
++      ...(failoverInfo ? { failoverFromSlot: failoverInfo.fromSlot, failoverAttempts: failoverInfo.attempts, failoverReason: failoverInfo.reason || "usage_limit" } : {}),
+       workdir: opts.cd,
+       sandbox: !resuming || opts.sandboxConfigured ? opts.sandbox : "(Codex config on resume)",
+@@ -829,4 +861,26 @@
+   let stdoutBuf = "";
+
++  // First-response watchdog state: a turn the server accepted but never answers emits
++  // thread.started + turn.started and then nothing, while the overall --timeout (often
++  // off or hours long) would keep the job hanging silently.
++  const stallMs = firstResponseMs(opts);
++  let firstResponseSeen = false;
++  let stallFired = false;
++  let stallTimer = null;
++  let stallKillTimer = null;
++  const markResponse = (line) => {
++    if (firstResponseSeen) return;
++    let event;
++    try { event = JSON.parse(line); } catch { /* unknown output: don't risk replay */ }
++    if (event?.type === "turn.started") {
++      armFirstResponse();
++      return;
++    }
++    if (event?.type === "thread.started" ||
++        (event?.type === "error" && /^Reconnecting\b/i.test(event.message || ""))) return;
++    firstResponseSeen = true;
++    if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; }
++  };
++
+   // Decode across chunk boundaries: a multibyte UTF-8 character split between
+   // two data events would otherwise decode as U+FFFD and corrupt the report.
+@@ -842,4 +896,5 @@
+       const tid = recordEventLine(run.eventsPath, line);
+       if (tid) threadId = tid;
++      markResponse(line);
+     }
+   });
+@@ -868,4 +923,20 @@
+     }, timeoutMs);
+   }
++  function armFirstResponse() {
++    if (settled || child.exitCode !== null || child.signalCode || stallTimer || stallFired || firstResponseSeen || stallMs === null ||
++        (dispatchState.deadlineMs !== null && Date.now() + stallMs >= dispatchState.deadlineMs)) return;
++    stallTimer = setTimeout(() => {
++      stallTimer = null;
++      if (settled || firstResponseSeen || watchdogFired || child.exitCode !== null || child.signalCode) return;
++      stallFired = true;
++      const slotLabel = accountInfo?.slot ? ` on Slot ${accountInfo.slot}${accountInfo.label ? ` (${accountInfo.label})` : ""}` : "";
++      process.stderr.write(`relay: Codex accepted the turn but sent no response within ${Math.round(stallMs / 1000)}s${slotLabel}; stopping the stalled turn\n`);
++      // Drain in-flight work events before deciding whether replay is safe.
++      killChild(child);
++      stallKillTimer = setTimeout(() => {
++        if (!settled) killChild(child, "SIGKILL");
++      }, 10_000);
++    }, stallMs);
++  }
+
+   const signalHandlers = [];
+@@ -878,4 +949,6 @@
+     if (watchdogTimer) clearTimeout(watchdogTimer);
+     if (sigkillTimer) clearTimeout(sigkillTimer);
++    if (stallTimer) clearTimeout(stallTimer);
++    if (stallKillTimer) clearTimeout(stallKillTimer);
+     clearSignals();
+   };
+@@ -951,4 +1024,5 @@
+     if (watchdogFired) killChild(child, "SIGKILL");
+     if (stdoutBuf.trim()) {
++      markResponse(stdoutBuf);
+       const tid = recordEventLine(run.eventsPath, stdoutBuf);
+       if (tid) threadId = tid;
+@@ -957,7 +1031,75 @@
+     // A timed-out run is never a success even if codex handles SIGTERM by exiting 0 -
+     // orchestrators key off status and the relay exit code.
++    const priorStalls = dispatchState.stalls || [];
++    if (stallFired && !watchdogFired) {
++      killChild(child, "SIGKILL");
++      const currentSlot = accountInfo?.slot ?? null;
++      const stalls = [...priorStalls, {
++        slot: currentSlot,
++        label: accountInfo?.label ?? null,
++        attempt: dispatchState.attempt,
++        afterMs: stallMs,
++        threadId,
++        at: new Date().toISOString(),
++      }];
++      const unsafeReplay = firstResponseSeen || Boolean(finalMessage) || code === 0;
++      const timeLeftForRetry = !unsafeReplay && (dispatchState.deadlineMs === null ||
++        (dispatchState.deadlineMs - Date.now()) > stallMs + 15_000);
++      const sameSlotStalls = stalls.filter((s) => s.slot === currentSlot).length;
++      if (timeLeftForRetry && !opts.resumeLast && sameSlotStalls < 2) {
++        process.stderr.write(`relay: retrying the stalled turn once on the same ${currentSlot ? `Slot ${currentSlot}` : "account"}...\n`);
++        archiveCodexAttemptArtifacts(run, dispatchState.attempt);
++        dispatchToCodex(opts, brief, run, writeResult, env, accountInfo, { ...dispatchState, attempt: dispatchState.attempt + 1, stalls });
++        return;
++      }
++      const resuming = Boolean(opts.resumeLast || opts.session);
++      const stallFailoverAllowed = !opts.noFailover && !opts.account && !opts.excludeAccount &&
++        !resuming && accountInfo?.source === "resolver" && process.env.HERMES_CODEX_NO_FAILOVER !== "1" && Boolean(currentSlot);
++      if (timeLeftForRetry && stallFailoverAllowed) {
++        const excludeSlots = [...new Set([...dispatchState.triedSlots, currentSlot])];
++        const alt = tryResolveAlternateCodexAccount(excludeSlots);
++        if (alt) {
++          process.stderr.write(
++            `relay: Slot ${currentSlot}${accountInfo.label ? ` (${accountInfo.label})` : ""} stalled twice without responding; failing over to Slot ${alt.slot}${alt.label ? ` (${alt.label})` : ""}...\n`,
++          );
++          archiveCodexAttemptArtifacts(run, dispatchState.attempt);
++          const nextState = {
++            ...dispatchState,
++            attempt: dispatchState.attempt + 1,
++            triedSlots: [...excludeSlots, alt.slot],
++            stalls,
++          };
++          const nextWriter = makeResultWriter(opts, dispatchState.probeVersion, run, alt, {
++            fromSlot: dispatchState.firstSlot,
++            attempts: nextState.attempt,
++            reason: "first_response_stall",
++          });
++          dispatchToCodex(opts, brief, run, nextWriter, codexEnv(opts, alt), alt, nextState);
++          return;
++        }
++      }
++      const stopReason = unsafeReplay ? "late output or clean exit during cancellation; inspect work before retrying"
++        : !timeLeftForRetry ? "insufficient retry budget"
++        : !stallFailoverAllowed ? "account switch disabled for this run" : "no healthy alternate slot";
++      const stallResult = writeResult({
++        status: "failed",
++        exitCode: 124,
++        signal: signal ?? null,
++        threadId,
++        finalMessage,
++        touchedFiles: gitTouchedFiles(opts.cd),
++        stderrTail: stderrTail(run.stderrPath),
++        firstResponseStalls: stalls,
++        error: `No first response within ${Math.round(stallMs / 1000)}s (${stalls.length} stall(s)); ${stopReason}`,
++        unsafeReplay,
++      });
++      printSummary(stallResult, run.resultPath);
++      process.exit(stallResult.exitCode);
++    }
+     const succeeded = code === 0 && !watchdogFired;
+     const hitLimit = !succeeded && !watchdogFired ? maybeMarkCodexCooldown(accountInfo, run) : false;
+-    const failoverAllowed = !opts.noFailover && !opts.account && process.env.HERMES_CODEX_NO_FAILOVER !== "1" && dispatchState.attempt < 2;
++    // Count distinct slots (not attempts) so a same-slot stall retry never blocks a later usage-limit failover.
++    const failoverAllowed = !opts.noFailover && !opts.account && !opts.excludeAccount &&
++      accountInfo?.source === "resolver" && process.env.HERMES_CODEX_NO_FAILOVER !== "1" && new Set(dispatchState.triedSlots).size < 2;
+     const hasTimeLeft = dispatchState.deadlineMs === null || (dispatchState.deadlineMs - Date.now()) > 15_000;
+     if (hitLimit && failoverAllowed && hasTimeLeft && accountInfo?.slot) {
+@@ -995,4 +1137,5 @@
+       ...(succeeded ? {} : { stderrTail: stderrTail(run.stderrPath) }),
+       ...(watchdogFired ? { error: `codex did not finish within --timeout ${opts.timeout}; killed by the relay watchdog` } : {}),
++      ...(priorStalls.length ? { firstResponseStalls: priorStalls } : {}),
+     });
+     printSummary(result, run.resultPath);
+@@ -1048,9 +1191,13 @@
+   }
+   if (result.failoverFromSlot) {
+-    lines.push(`account failover: automatically switched from Slot ${result.failoverFromSlot} to Slot ${result.accountSlot} on usage limit`);
++    const why = result.failoverReason === "first_response_stall" ? "after repeated first-response stalls" : "on usage limit";
++    lines.push(`account failover: automatically switched from Slot ${result.failoverFromSlot} to Slot ${result.accountSlot} ${why}`);
++  }
++  if (result.firstResponseStalls && result.firstResponseStalls.length) {
++    lines.push(`first-response stalls: ${result.firstResponseStalls.map((s) => `Slot ${s.slot ?? "?"} attempt ${s.attempt}`).join(", ")}`);
+   }
+   if (result.accountWarning) lines.push(`account warning: ${result.accountWarning}`);
+-  if (result.signal === "SIGKILL" && result.status === "failed") lines.push("hint: the host killed the process (commonly the OOM killer or a supervisor timeout) — this is not a codex error; check host memory and re-dispatch, or split the task into smaller briefs.");
+-  if (result.signal === "SIGTERM" && result.status === "failed") lines.push("hint: something outside the relay terminated codex (a supervisor, the session ending, or a manual kill) — when the relay itself does the killing it reports status \"timeout\" or \"aborted\" instead; inspect the working tree before re-dispatching.");
++  if (result.signal === "SIGKILL" && result.status === "failed" && !result.firstResponseStalls?.length) lines.push("hint: the host killed the process (commonly the OOM killer or a supervisor timeout) — this is not a codex error; check host memory and re-dispatch, or split the task into smaller briefs.");
++  if (result.signal === "SIGTERM" && result.status === "failed" && !result.firstResponseStalls?.length) lines.push("hint: something outside the relay terminated codex (a supervisor, the session ending, or a manual kill) — when the relay itself does the killing it reports status \"timeout\" or \"aborted\" instead; inspect the working tree before re-dispatching.");
+   if (result.resumeLast) lines.push("mode: resumed most recent session");
+   if (result.session) lines.push(`mode: resumed session ${result.session}`);
+--- a/codex-stall-supervisor.py
++++ b/codex-stall-supervisor.py
+@@ -86,4 +86,6 @@
+         while proc.poll() is None:
+             time.sleep(30)
++            if proc.poll() is not None:
++                break
+             pos, saw, tid = scan(events, pos)
+             session = tid or session
+@@ -105,10 +107,14 @@
+             res = json.loads((out / "result.json").read_text())
+             status, session = res.get("status"), res.get("threadId") or session
+-            relay_stalled = proc.returncode == 124 and bool(res.get("firstResponseStalls"))
++            relay_stalled = (proc.returncode == 124 or res.get("unsafeReplay") is True) and bool(res.get("firstResponseStalls"))
+         except (OSError, ValueError):
+             pass
+         log(f"end {out.name} rc={proc.returncode} status={status} stalled={stalled} relay_stalled={relay_stalled}")
+-        if not stalled and not relay_stalled and status != "timeout":
+-            return 0
++        # A first-response failure has already spent the relay's bounded retry
++        # budget, or stopped because replay could duplicate work. Never stack it.
++        if relay_stalled:
++            return 124
++        if not stalled and status != "timeout":
++            return proc.returncode or (0 if status == "completed" else 1)
+         if session:
+             brief = a.continue_brief
