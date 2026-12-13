@@ -49,6 +49,10 @@ python3 <SKILL_DIR>/scripts/accounts_usage_cli.py analytics-config --price custo
 
 Add `--json` to any command when you need structured output to summarize or post-process.
 
+## Codex identity
+
+In the full edition use the returned slot key and label, never the row's position in the pool. ID-backed pins follow the account. Check CLI resolver metadata and relay result (`accountSlot`, `accountLabel`, `failoverReason`) separately from subscription meters. The Market edition does not access CLI identities; its provider snapshot does not attribute usage to individual jobs.
+
 ## Reporting Checklist
 When answering the user:
 1. Lead with active subscriptions/accounts discovered on the machine and their current routing mode + weighted split (e.g., `60/40 A→B`).

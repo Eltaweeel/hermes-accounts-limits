@@ -4,6 +4,12 @@
 
 Unified multi-account visibility, **user-configurable weighted pooling** with 5-hour clock priming, per-chat account pinning with automatic failover, **90-day cost & token analytics**, live subscription usage limits, and a **companion shareable Hermes skill** for **Hermes Agent** and **Hermes Desktop**.
 
+## Codex account identity and stalled delegations
+
+The full edition matches Codex pool identities to unambiguous native CLI slots. It reads local CLI login claims for this match; set `HERMES_ACCOUNT_CLI_ANCHORS=0` to disable it. Explicit `HERMES_ACCOUNT_SLOT_MAP` label mappings take precedence. Changing priority does not rename an account. Existing ID-backed chat pins keep their account, including when a slot is relettered; old letter-only pins follow the letter. Stale usage results and routing forms are invalidated on a remap.
+
+The [optional relay integration](integrations/codex/) covers first-response stalls and was exercised with Codex CLI 0.176.0. It is not part of the plugin installer or the Market catalog edition. The catalog uses public account metadata only; pool position is not a CLI slot.
+
 ## Features
 - **Automatic account discovery on any machine & profile:** Discovers linked accounts on the active Hermes gateway and profile (OpenAI Codex, Antigravity, Claude, and other providers in `auth.json`) — works with 1, 2, or N accounts and any account labels. Unlinked provider sections stay hidden.
 - **90-day Cost, Token & Cache Analytics (`Cost & Tokens (90d)` tab & `/analytics/summary`):** T3 Code-inspired local usage analytics across **Hermes Agent** (active profile's `state.db` by default; other profiles opt-in via `include_other_profiles`), **Codex CLI**, **Claude Code**, **OpenCode**, **Pi Agent**, **Grok Build**, and **Antigravity**. Includes `24h`, `7d`, `30d`, and `90d` windows, IANA timezone DST-safe hourly/daily bar charts, prompt cache hit-rate metrics, API-equivalent USD cost estimation, configurable local retention cache (default `92 days`, up to `unlimited`), custom model pricing overrides, `Map to` model aliases, and include/exclude model filters.

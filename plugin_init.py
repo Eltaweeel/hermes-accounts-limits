@@ -265,6 +265,9 @@ def _install_hooks() -> None:
             binding = rt_mod.get_session_binding(home, sids, provider) if sids else None
             pinned_key = binding['account'] if binding else None
             pinned_id = binding.get('account_id') if binding else None
+            if provider == 'openai-codex' and pinned_id and pinned_key:
+                # Include cooled-down rows so a failover still names the correct origin.
+                pinned_key = key_by_id.get(pinned_id, pinned_key)
 
             pending_meta: dict[str, Any] | None = None
             if pinned_key:
