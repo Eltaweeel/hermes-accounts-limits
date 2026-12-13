@@ -434,6 +434,47 @@ class CatalogProfileIsolationTests(unittest.TestCase):
         self.assertEqual(_hermes_source(sum_reoff)['archived_files'], 0)
         self.assertEqual(_hermes_source(sum_reoff)['profile_scope'], 'active_profile')
 
+    def test_ytd_and_custom_range_preserve_profile_isolation_and_validate_dates(self):
+        self._use_profile(self.root_home)
+        now_day = datetime.now(timezone.utc).date()
+        expected_ytd_days = (now_day - now_day.replace(month=1, day=1)).days + 1
+
+        r_ytd = self.client.get('/api/plugins/accounts-limits/analytics/summary?window=ytd&tz=UTC')
+        self.assertEqual(r_ytd.status_code, 200, r_ytd.text)
+        ytd = r_ytd.json()
+        self.assertEqual(ytd['window'], 'ytd')
+        self.assertEqual(ytd['start_date'], f'{now_day.year}-01-01')
+        self.assertEqual(ytd['end_date'], now_day.isoformat())
+        self.assertEqual(len(ytd['buckets']), expected_ytd_days)
+        # Active-profile isolation preserved on YTD (root-model only = 1000 tokens)
+        self.assertEqual(ytd['totals']['total_tokens'], 1000)
+        self.assertEqual([m['model'] for m in ytd['by_model']], ['root-model'])
+
+        # Custom single-day range matching today
+        today_iso = now_day.isoformat()
+        r_custom = self.client.get(
+            f'/api/plugins/accounts-limits/analytics/summary?window=custom&start_date={today_iso}&end_date={today_iso}&tz=UTC'
+        )
+        self.assertEqual(r_custom.status_code, 200, r_custom.text)
+        cust = r_custom.json()
+        self.assertEqual(cust['window'], 'custom')
+        self.assertEqual(cust['days_in_range'], 1)
+        self.assertEqual(len(cust['buckets']), 1)
+        self.assertEqual(cust['totals']['total_tokens'], 1000)
+
+        # Missing or inverted custom dates return 422
+        r_missing = self.client.get('/api/plugins/accounts-limits/analytics/summary?window=custom&tz=UTC')
+        self.assertEqual(r_missing.status_code, 422)
+        r_inv = self.client.get(
+            '/api/plugins/accounts-limits/analytics/summary?window=custom&start_date=2026-12-10&end_date=2026-12-01&tz=UTC'
+        )
+        self.assertEqual(r_inv.status_code, 422)
+
+        # /inventory supports ytd and custom too
+        r_inv_ytd = self.client.get('/api/plugins/accounts-limits/inventory?window=ytd&tz=UTC')
+        self.assertEqual(r_inv_ytd.status_code, 200, r_inv_ytd.text)
+        self.assertEqual(r_inv_ytd.json()['analytics']['window'], 'ytd')
+
 
 if __name__ == '__main__':
     unittest.main()

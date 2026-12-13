@@ -7,7 +7,7 @@ import { jsx, jsxs } from 'react/jsx-runtime';
 
 const API_BASE = '/api/plugins/accounts-limits';
 const STYLE_ID = 'accounts-limits-catalog-css';
-const WINDOWS = ['24h', '7d', '30d', '90d'];
+const WINDOWS = ['24h', '7d', '30d', '90d', 'ytd', 'custom'];
 const RATIO_PRESETS = [[50, 50], [60, 40], [70, 30], [80, 20], [90, 10]];
 const STRATEGY_LABELS = {
   fill_first: 'Fill first',
@@ -370,18 +370,49 @@ function AnalyticsSettings({ configData, onSave, pending }) {
   ] });
 }
 
+function fmtIsoDateLocal(d) {
+  const dt = d instanceof Date ? d : new Date();
+  const y = dt.getFullYear();
+  const m = String(dt.getMonth() + 1).padStart(2, '0');
+  const day = String(dt.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function defaultCustomRange() {
+  const now = new Date();
+  const end = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const start = new Date(end.getTime());
+  start.setDate(start.getDate() - 29);
+  return { startDate: fmtIsoDateLocal(start), endDate: fmtIsoDateLocal(end) };
+}
+
+function fmtWindowLabel(w, startDate, endDate) {
+  if (w === 'ytd') return 'YTD';
+  if (w === 'custom') return startDate && endDate ? `${startDate} → ${endDate}` : 'Custom';
+  return w;
+}
+
 function AnalyticsTab({ ctx, scope }) {
   const qc = useQueryClient();
   const [win, setWin] = useState('30d');
+  const [customRange, setCustomRange] = useState(() => defaultCustomRange());
   const [metric, setMetric] = useState('cost');
   const [srcFilter, setSrcFilter] = useState('');
   const [showSettings, setShowSettings] = useState(false);
   const tz = typeof Intl !== 'undefined' ? (Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC') : 'UTC';
+  const isCustom = win === 'custom';
+  const customInvalid = isCustom && (!customRange.startDate || !customRange.endDate || customRange.startDate > customRange.endDate);
+  const rangeLabel = fmtWindowLabel(win, customRange.startDate, customRange.endDate);
 
   const summaryQ = useQuery({
-    queryKey: ['accounts-limits', 'analytics', scope, win, srcFilter, tz],
+    queryKey: ['accounts-limits', 'analytics', scope, win, isCustom ? customRange.startDate : '', isCustom ? customRange.endDate : '', srcFilter, tz],
+    enabled: !customInvalid,
     queryFn: () => {
       const qs = new URLSearchParams({ window: win, tz });
+      if (isCustom && customRange.startDate && customRange.endDate) {
+        qs.set('start_date', customRange.startDate);
+        qs.set('end_date', customRange.endDate);
+      }
       if (srcFilter) qs.set('source', srcFilter);
       return ctx.rest.get(`${API_BASE}/analytics/summary?${qs.toString()}`);
     },
@@ -410,8 +441,8 @@ function AnalyticsTab({ ctx, scope }) {
   const data = summaryQ.data ?? {};
   const totals = data.totals ?? {};
   const buckets = data.buckets ?? [];
-  const sources = data.sources ?? [];
-  const models = data.models ?? [];
+  const sources = data.by_source ?? data.sources ?? [];
+  const models = data.by_model ?? data.models ?? [];
   const maxVal = Math.max(1e-9, ...buckets.map(b => metric === 'cost' ? Number(b.cost_usd || 0) : Number(b.total_tokens || 0)));
 
   return jsxs('div', { children: [
@@ -420,7 +451,7 @@ function AnalyticsTab({ ctx, scope }) {
         type: 'button',
         className: `alc-tab ${win === w ? 'alc-on' : ''}`,
         onClick: () => setWin(w),
-        children: w,
+        children: w === 'ytd' ? 'YTD' : (w === 'custom' ? 'Custom' : w),
       }, w)) }),
       jsxs('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' }, children: [
         jsxs('div', { className: 'alc-seg', children: [
@@ -430,10 +461,20 @@ function AnalyticsTab({ ctx, scope }) {
         jsx('button', { type: 'button', className: 'alc-btn', onClick: () => setShowSettings(s => !s), children: showSettings ? 'Hide settings' : 'Pricing & filters' }),
       ] }),
     ] }),
+    isCustom ? jsxs('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', marginBottom: 12 }, children: [
+      jsx('span', { className: 'alc-faint', children: 'From:' }),
+      jsx('input', { type: 'date', className: 'alc-input', value: customRange.startDate, max: customRange.endDate || undefined,
+        onChange: e => setCustomRange(prev => ({ ...prev, startDate: e?.target?.value ?? '' })) }),
+      jsx('span', { className: 'alc-faint', children: 'To:' }),
+      jsx('input', { type: 'date', className: 'alc-input', value: customRange.endDate, min: customRange.startDate || undefined,
+        onChange: e => setCustomRange(prev => ({ ...prev, endDate: e?.target?.value ?? '' })) }),
+      customInvalid ? jsx('span', { className: 'alc-faint', style: { color: '#dc2626' }, children: 'Start date must be on or before end date.' }) : null,
+    ] }) : null,
+    data.retention_clipped ? jsx('div', { className: 'alc-notice', children: `Local retention cache is set to ${data.retention_days}d. Raise retention to 365 days or Unlimited under "Pricing & filters" to keep full history for ${rangeLabel}.` }) : null,
     showSettings ? jsx(AnalyticsSettings, { configData: configQ.data, onSave: b => saveCfg.mutate(b), pending: saveCfg.isPending }) : null,
     jsxs('div', { className: 'alc-grid', children: [
       jsxs('div', { className: 'alc-card', style: { marginBottom: 0 }, children: [
-        jsx('div', { className: 'alc-kpi-label', children: `API-Equivalent Spend (${win})` }),
+        jsx('div', { className: 'alc-kpi-label', children: `API-Equivalent Spend (${rangeLabel})` }),
         jsx('div', { className: 'alc-kpi-val', children: fmtUsd(totals.cost_usd) }),
         jsx('div', { className: 'alc-kpi-sub', children: `Status: ${totals.usage_status || 'ok'}` }),
       ] }),
@@ -450,11 +491,11 @@ function AnalyticsTab({ ctx, scope }) {
       jsxs('div', { className: 'alc-card', style: { marginBottom: 0 }, children: [
         jsx('div', { className: 'alc-kpi-label', children: 'Recorded Turns' }),
         jsx('div', { className: 'alc-kpi-val', children: String(totals.turns ?? 0) }),
-        jsx('div', { className: 'alc-kpi-sub', children: `Timezone: ${data.timezone || tz}` }),
+        jsx('div', { className: 'alc-kpi-sub', children: `Timezone: ${data.time_zone || data.timezone || tz}` }),
       ] }),
     ] }),
     jsxs('div', { className: 'alc-card', children: [
-      jsx('div', { className: 'alc-card-title', style: { marginBottom: 4 }, children: `${metric === 'cost' ? 'Estimated API-Equivalent Spend' : 'Token Volume'} (${win})` }),
+      jsx('div', { className: 'alc-card-title', style: { marginBottom: 4 }, children: `${metric === 'cost' ? 'Estimated API-Equivalent Spend' : 'Token Volume'} (${rangeLabel})` }),
       buckets.length ? jsx('div', { className: 'alc-chart', children: buckets.map((b, idx) => {
         const val = metric === 'cost' ? Number(b.cost_usd || 0) : Number(b.total_tokens || 0);
         const pct = Math.max(2, Math.round((val / maxVal) * 100));
@@ -467,12 +508,15 @@ function AnalyticsTab({ ctx, scope }) {
         jsx('h3', { className: 'alc-card-title', children: 'Local Sources' }),
         srcFilter ? jsx('button', { type: 'button', className: 'alc-btn', onClick: () => setSrcFilter(''), children: 'Clear filter' }) : null,
       ] }),
-      jsxs('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 8 }, children: sources.map(s => jsx('button', {
-        type: 'button',
-        className: `alc-btn ${srcFilter === s.key ? 'alc-on' : ''}`,
-        onClick: () => setSrcFilter(cur => cur === s.key ? '' : s.key),
-        children: `${s.label}: ${fmtUsd(s.cost_usd)} · ${fmtTokens(s.total_tokens)}`,
-      }, s.key)) }),
+      jsxs('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 8 }, children: sources.map(s => {
+        const sid = s.id || s.key;
+        return jsx('button', {
+          type: 'button',
+          className: `alc-btn ${srcFilter === sid ? 'alc-on' : ''}`,
+          onClick: () => setSrcFilter(cur => cur === sid ? '' : sid),
+          children: `${s.label}: ${fmtUsd(s.cost_usd)} · ${fmtTokens(s.total_tokens)}`,
+        }, sid);
+      }) }),
     ] }) : null,
     jsxs('div', { className: 'alc-card', children: [
       jsx('h3', { className: 'alc-card-title', style: { marginBottom: 8 }, children: 'Per-Model Breakdown' }),

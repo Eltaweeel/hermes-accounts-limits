@@ -138,7 +138,13 @@ def cmd_inventory(args: argparse.Namespace) -> int:
         providers = rt.discover_all_providers(home, default_claude_dir=user_home / '.claude')
     pool_cfg = rt.read_pool_config(home)
     analytics = ua.build_usage_summary(
-        home, user_home=user_home, window=args.window, tz=args.tz, refresh=args.refresh
+        home,
+        user_home=user_home,
+        window=args.window,
+        start_date=args.start_date,
+        end_date=args.end_date,
+        tz=args.tz,
+        refresh=args.refresh,
     )
     tot = analytics['totals']
     usage_status = tot.get('usage_status', 'complete')
@@ -149,6 +155,9 @@ def cmd_inventory(args: argparse.Namespace) -> int:
         'providers': providers,
         'analytics': {
             'window': analytics['window'],
+            'start_date': analytics.get('start_date'),
+            'end_date': analytics.get('end_date'),
+            'days_in_range': analytics.get('days_in_range'),
             'time_zone': analytics['time_zone'],
             'usage_status': usage_status,
             'totals': tot,
@@ -156,6 +165,7 @@ def cmd_inventory(args: argparse.Namespace) -> int:
             'top_models': analytics['by_model'][:10],
             'unpriced_models': analytics['unpriced_models'],
             'retention_days': analytics['retention_days'],
+            'retention_clipped': analytics.get('retention_clipped', False),
         },
     }
     lines = [
@@ -199,14 +209,17 @@ def cmd_analytics(args: argparse.Namespace) -> int:
         home,
         user_home=user_home,
         window=args.window,
+        start_date=args.start_date,
+        end_date=args.end_date,
         tz=args.tz,
         source_filter=args.source,
         refresh=args.refresh,
     )
     tot = summary['totals']
     usage_status = tot.get('usage_status', 'complete')
+    range_tag = f" {summary['start_date']}..{summary['end_date']}" if summary.get('start_date') and summary.get('end_date') else ''
     lines = [
-        f"Usage Analytics ({summary['window']}, tz={summary['time_zone']}, retention={summary['retention_days']})",
+        f"Usage Analytics ({summary['window']}{range_tag}, tz={summary['time_zone']}, retention={summary['retention_days']})",
         f"  API-Equivalent Cost : {_fmt_usd(tot['cost_usd'])} ({usage_status})",
         f"  Total Tokens        : {_fmt_tokens(tot['total_tokens'])} (in={_fmt_tokens(tot['input_tokens'])}, out={_fmt_tokens(tot['output_tokens'])})",
         f"  Prompt Cache        : hit={_fmt_pct(tot['cache_hit_rate'])} (read={_fmt_tokens(tot['cached_input_tokens'])}, write={_fmt_tokens(tot['cache_creation_tokens'])})",
@@ -340,13 +353,17 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest='cmd', required=True)
 
     inv = sub.add_parser('inventory', help='Discover all subscriptions, accounts, pool ratios, and usage on this machine')
-    inv.add_argument('--window', default='30d', choices=['24h', '7d', '30d', '90d'])
+    inv.add_argument('--window', default='30d', choices=['24h', '7d', '30d', '90d', 'ytd', 'custom'])
+    inv.add_argument('--start-date', default=None, help='Start date YYYY-MM-DD (required when --window custom)')
+    inv.add_argument('--end-date', default=None, help='End date YYYY-MM-DD (required when --window custom)')
     inv.add_argument('--tz', default=None, help='IANA timezone (e.g. UTC, America/New_York, Africa/Cairo)')
     inv.add_argument('--refresh', action='store_true', help='Force full rescan of local logs')
     inv.set_defaults(func=cmd_inventory)
 
-    an = sub.add_parser('analytics', help='90-day API-equivalent cost, token, and cache analytics')
-    an.add_argument('--window', default='30d', choices=['24h', '7d', '30d', '90d'])
+    an = sub.add_parser('analytics', help='API-equivalent cost, token, and cache analytics (24h/7d/30d/90d/ytd/custom)')
+    an.add_argument('--window', default='30d', choices=['24h', '7d', '30d', '90d', 'ytd', 'custom'])
+    an.add_argument('--start-date', default=None, help='Start date YYYY-MM-DD (required when --window custom)')
+    an.add_argument('--end-date', default=None, help='End date YYYY-MM-DD (required when --window custom)')
     an.add_argument('--tz', default=None)
     an.add_argument('--source', default=None, help='Filter to one source (hermes, codex, claude, opencode, pi, grok, antigravity)')
     an.add_argument('--top', type=int, default=15, help='Max models to print in text mode')

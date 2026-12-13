@@ -53,6 +53,37 @@ class Watchdog(unittest.TestCase):
                 self.assertEqual(launch.call_count, 1)
                 self.assertEqual(rc, 124)
 
+    def test_supervisor_auto_omits_account_and_pins_owning_slot_on_resume(self):
+        import runpy
+        from unittest.mock import patch
+        module = runpy.run_path(str(RELAY.with_name('codex-stall-supervisor.py')))
+        with tempfile.TemporaryDirectory() as tmp:
+            seen_cmds = []
+            def dispatch(cmd, **kw):
+                seen_cmds.append(list(cmd))
+                out = Path(cmd[cmd.index('--out-dir') + 1])
+                out.mkdir()
+                if len(seen_cmds) == 1:
+                    (out / 'result.json').write_text(json.dumps({
+                        'status': 'timeout', 'threadId': 'tid-auto-1', 'accountSlot': 'A',
+                    }))
+                    return type('Done', (), {'poll': lambda self: 143, 'returncode': 143})()
+                (out / 'result.json').write_text(json.dumps({
+                    'status': 'completed', 'threadId': 'tid-auto-1', 'accountSlot': 'A',
+                }))
+                return type('Done', (), {'poll': lambda self: 0, 'returncode': 0})()
+            args = ['supervisor', '--name', 'sample', '--brief', 'unused',
+                    '--cd', tmp, '--continue-brief', 'unused', '--out-root', tmp, '--max-restarts', '1']
+            with patch.object(sys, 'argv', args), patch.object(subprocess, 'Popen', side_effect=dispatch):
+                rc = module['main']()
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(seen_cmds), 2)
+            self.assertNotIn('--account', seen_cmds[0])
+            self.assertIn('--account', seen_cmds[1])
+            self.assertEqual(seen_cmds[1][seen_cmds[1].index('--account') + 1], 'A')
+            self.assertIn('--session', seen_cmds[1])
+            self.assertEqual(seen_cmds[1][seen_cmds[1].index('--session') + 1], 'tid-auto-1')
+
     def test_silent_then_recover(self):
         calls, result = self.run_case('s')
         self.assertEqual(calls, 'BB')

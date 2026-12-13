@@ -10,7 +10,7 @@ import { jsx, jsxs } from 'react/jsx-runtime';
 const PATH = '/accounts-limits';
 const MODES = ['a_first', 'b_first', 'pool_ab', 'pool_ba'];
 export const POOL_RATIO_PRESETS = [[50, 50], [60, 40], [70, 30], [80, 20], [90, 10]];
-export const ANALYTICS_WINDOWS = ['24h', '7d', '30d', '90d'];
+export const ANALYTICS_WINDOWS = ['24h', '7d', '30d', '90d', 'ytd', 'custom'];
 const EFFECT = 'New credential selections only; existing requests are not rebound.';
 const sectionStyle = { border: '1px solid var(--ui-stroke-secondary)', borderRadius: 8, padding: 16 };
 const muted = { color: 'var(--ui-text-secondary)' };
@@ -460,13 +460,33 @@ function usePoolRatioMutation(ctx, runtime, scope) {
     }
   });
 }
-function useAnalyticsSummaryQuery(ctx, runtime, scope, { window = '30d', source = '', enabled = false } = {}) {
+export function formatIsoDateLocal(d) {
+  const dt = d instanceof Date ? d : new Date();
+  const y = dt.getFullYear();
+  const m = String(dt.getMonth() + 1).padStart(2, '0');
+  const day = String(dt.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+export function defaultCustomRange(now = new Date()) {
+  const end = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const start = new Date(end.getTime());
+  start.setDate(start.getDate() - 29);
+  return { startDate: formatIsoDateLocal(start), endDate: formatIsoDateLocal(end) };
+}
+export function analyticsWindowLabel(w, startDate = '', endDate = '') {
+  if (w === 'ytd') return 'YTD';
+  if (w === 'custom') return startDate && endDate ? `${startDate} → ${endDate}` : 'Custom';
+  return String(w || '30d');
+}
+function useAnalyticsSummaryQuery(ctx, runtime, scope, { window = '30d', startDate = '', endDate = '', source = '', enabled = false } = {}) {
   const missingScope = useValue(runtime.backendMissing ?? runtime.emptyAtom);
   const backendMissing = Boolean(missingScope && missingScope === scopeKey(scope));
   const tz = detectLocalTimeZone();
-  const queryEnabled = allowed(scope) && Boolean(enabled) && !backendMissing;
+  const isCustom = window === 'custom';
+  const customValid = !isCustom || (Boolean(startDate) && Boolean(endDate) && startDate <= endDate);
+  const queryEnabled = allowed(scope) && Boolean(enabled) && !backendMissing && customValid;
   return useQuery({
-    queryKey: ['accounts-limits', scope.connectionId, scope.profile, scope.epoch, 'analytics-summary', window, source || 'all', tz],
+    queryKey: ['accounts-limits', scope.connectionId, scope.profile, scope.epoch, 'analytics-summary', window, isCustom ? startDate : '', isCustom ? endDate : '', source || 'all', tz],
     enabled: queryEnabled,
     staleTime: 60000,
     refetchOnWindowFocus: false,
@@ -475,6 +495,10 @@ function useAnalyticsSummaryQuery(ctx, runtime, scope, { window = '30d', source 
       await verifyCurrent(runtime, scope);
       assertCurrent(runtime, scope);
       const parts = [`window=${encodeURIComponent(window)}`, `tz=${encodeURIComponent(tz)}`];
+      if (isCustom && startDate && endDate) {
+        parts.push(`start_date=${encodeURIComponent(startDate)}`);
+        parts.push(`end_date=${encodeURIComponent(endDate)}`);
+      }
       if (source) parts.push(`source=${encodeURIComponent(source)}`);
       const data = await ctx.rest(`/analytics/summary?${parts.join('&')}`, { method: 'GET', timeoutMs: 90000 });
       assertCurrent(runtime, scope);
@@ -1240,12 +1264,22 @@ function AnalyticsSettingsPanel({ configData, saveMutation }) {
 }
 function AnalyticsSection({ ctx, runtime, scope, safe, enabled }) {
   const [windowKey, setWindowKey] = useState('30d');
+  const [customRange, setCustomRange] = useState(() => defaultCustomRange());
   const [metric, setMetric] = useState('cost');
   const [sourceFilter, setSourceFilter] = useState('');
   const [showSettings, setShowSettings] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const client = useQueryClient();
-  const summaryQuery = useAnalyticsSummaryQuery(ctx, runtime, scope, { window: windowKey, source: sourceFilter, enabled: safe && enabled });
+  const isCustom = windowKey === 'custom';
+  const customInvalid = isCustom && (!customRange.startDate || !customRange.endDate || customRange.startDate > customRange.endDate);
+  const rangeLabel = analyticsWindowLabel(windowKey, customRange.startDate, customRange.endDate);
+  const summaryQuery = useAnalyticsSummaryQuery(ctx, runtime, scope, {
+    window: windowKey,
+    startDate: customRange.startDate,
+    endDate: customRange.endDate,
+    source: sourceFilter,
+    enabled: safe && enabled
+  });
   const configQuery = useAnalyticsConfigQuery(ctx, runtime, scope, { enabled: safe && enabled && showSettings });
   const saveMutation = useAnalyticsConfigMutation(ctx, runtime, scope);
   const data = summaryQuery.data;
@@ -1256,16 +1290,20 @@ function AnalyticsSection({ ctx, runtime, scope, safe, enabled }) {
   const unpriced = Array.isArray(data?.unpriced_models) ? data.unpriced_models : [];
   const maxVal = buckets.reduce((acc, b) => Math.max(acc, metric === 'cost' ? Number(b.cost_usd || 0) : Number(b.total_tokens || 0)), 0) || 1;
   const forceRefresh = async () => {
-    if (refreshing || !current(runtime, scope)) return;
+    if (refreshing || customInvalid || !current(runtime, scope)) return;
     setRefreshing(true);
     try {
       await verifyCurrent(runtime, scope);
       const tz = detectLocalTimeZone();
       const parts = [`window=${encodeURIComponent(windowKey)}`, `tz=${encodeURIComponent(tz)}`, 'refresh=true'];
+      if (isCustom && customRange.startDate && customRange.endDate) {
+        parts.push(`start_date=${encodeURIComponent(customRange.startDate)}`);
+        parts.push(`end_date=${encodeURIComponent(customRange.endDate)}`);
+      }
       if (sourceFilter) parts.push(`source=${encodeURIComponent(sourceFilter)}`);
       const fresh = await ctx.rest(`/analytics/summary?${parts.join('&')}`, { method: 'GET', timeoutMs: 90000 });
       if (current(runtime, scope)) {
-        client.setQueryData(['accounts-limits', scope.connectionId, scope.profile, scope.epoch, 'analytics-summary', windowKey, sourceFilter || 'all', tz], fresh);
+        client.setQueryData(['accounts-limits', scope.connectionId, scope.profile, scope.epoch, 'analytics-summary', windowKey, isCustom ? customRange.startDate : '', isCustom ? customRange.endDate : '', sourceFilter || 'all', tz], fresh);
       }
     } catch {
       // Surface via query state on next fetch
@@ -1273,7 +1311,7 @@ function AnalyticsSection({ ctx, runtime, scope, safe, enabled }) {
       setRefreshing(false);
     }
   };
-  return jsxs('section', { className: 'al-section', 'aria-label': '90-day cost and token analytics', 'data-analytics-panel': 'true', children: [
+  return jsxs('section', { className: 'al-section', 'aria-label': 'Cost and token analytics', 'data-analytics-panel': 'true', children: [
     jsxs('div', { className: 'al-toolbar', children: [
       jsxs('div', { className: 'al-row', children: [
         jsx('div', { className: 'al-seg', children: [
@@ -1282,28 +1320,38 @@ function AnalyticsSection({ ctx, runtime, scope, safe, enabled }) {
         ] }),
         jsx('div', { className: 'al-seg', children: ANALYTICS_WINDOWS.map(w => jsx('button', {
           type: 'button', className: `al-btn ${windowKey === w ? 'al-selected' : ''}`, 'data-analytics-window': w,
-          onClick: () => setWindowKey(w), children: w
+          onClick: () => setWindowKey(w), children: w === 'ytd' ? 'YTD' : (w === 'custom' ? 'Custom' : w)
         }, w)) })
       ] }),
       jsxs('div', { className: 'al-row', children: [
-        jsx('button', { type: 'button', className: 'al-btn', 'data-analytics-refresh': 'true', disabled: refreshing || summaryQuery.isFetching, onClick: forceRefresh,
+        jsx('button', { type: 'button', className: 'al-btn', 'data-analytics-refresh': 'true', disabled: refreshing || customInvalid || summaryQuery.isFetching, onClick: forceRefresh,
           children: refreshing || summaryQuery.isFetching ? 'Scanning…' : '↻ Rescan logs' }),
         jsx('button', { type: 'button', className: `al-btn ${showSettings ? 'al-selected' : ''}`, 'data-analytics-settings-toggle': 'true',
           onClick: () => setShowSettings(v => !v), children: showSettings ? 'Hide pricing & filters' : 'Pricing, aliases & retention' })
       ] })
     ] }),
+    isCustom ? jsxs('div', { className: 'al-row', 'data-analytics-custom-range': 'true', style: { marginBottom: 12 }, children: [
+      jsx('label', { className: 'al-faint', children: 'From:' }),
+      jsx('input', { type: 'date', className: 'al-input', 'data-analytics-start-date': 'true', value: customRange.startDate, max: customRange.endDate || undefined,
+        onChange: e => setCustomRange(prev => ({ ...prev, startDate: e?.target?.value ?? '' })) }),
+      jsx('label', { className: 'al-faint', children: 'To:' }),
+      jsx('input', { type: 'date', className: 'al-input', 'data-analytics-end-date': 'true', value: customRange.endDate, min: customRange.startDate || undefined,
+        onChange: e => setCustomRange(prev => ({ ...prev, endDate: e?.target?.value ?? '' })) }),
+      customInvalid ? jsx('span', { className: 'al-faint', role: 'alert', 'data-analytics-range-error': 'true', style: { color: 'var(--ui-red)' }, children: 'Start date must be on or before end date.' }) : null
+    ] }) : null,
     summaryQuery.isError ? jsx('p', { role: 'alert', className: 'al-banner al-bad', children: 'Analytics request failed. Ensure the gateway runs accounts-limits v5.0+.' }) : null,
     !data && summaryQuery.isLoading ? jsx('div', { className: 'al-banner al-info', children: 'Scanning local Hermes, Codex, Claude, and agent usage logs…' }) : null,
+    data?.retention_clipped ? jsx('div', { className: 'al-banner al-info', 'data-retention-clipped': 'true', children: `Local retention cache is set to ${data.retention_days}d. Raise retention to 365 days or Unlimited under "Pricing, aliases & retention" to keep full history for ${rangeLabel}.` }) : null,
     unpriced.length ? jsx('div', { className: 'al-banner al-warn', children: `Unpriced model(s) detected: ${unpriced.join(', ')}. Add custom pricing or an alias under "Pricing, aliases & retention" to include them in USD totals.` }) : null,
     totals ? jsxs('div', { children: [
       jsxs('div', { className: 'al-kpi-grid', children: [
         jsxs('div', { className: 'al-kpi', children: [
-          jsx('div', { className: 'al-kpi-k', children: `API-Equivalent Cost (${windowKey})` }),
+          jsx('div', { className: 'al-kpi-k', children: `API-Equivalent Cost (${rangeLabel})` }),
           jsx('div', { className: 'al-kpi-v', 'data-analytics-total-cost': 'true', children: formatUsd(totals.cost_usd) }),
           jsx('div', { className: 'al-kpi-sub', children: (totals.usage_status || data.status) === 'partial' ? 'Partial (some models unpriced)' : `Timezone: ${data.time_zone || 'UTC'}` })
         ] }),
         jsxs('div', { className: 'al-kpi', children: [
-          jsx('div', { className: 'al-kpi-k', children: `Total Tokens (${windowKey})` }),
+          jsx('div', { className: 'al-kpi-k', children: `Total Tokens (${rangeLabel})` }),
           jsx('div', { className: 'al-kpi-v', 'data-analytics-total-tokens': 'true', children: formatCompactTokens(totals.total_tokens) }),
           jsx('div', { className: 'al-kpi-sub', children: `In ${formatCompactTokens(totals.input_tokens)} · Out ${formatCompactTokens(totals.output_tokens)}` })
         ] }),
@@ -1320,7 +1368,7 @@ function AnalyticsSection({ ctx, runtime, scope, safe, enabled }) {
       ] }),
       jsxs('div', { className: 'al-chart-card', children: [
         jsxs('div', { className: 'al-section-head', style: { marginBottom: 6 }, children: [
-          jsx('div', { style: { fontWeight: 600 }, children: `${metric === 'cost' ? 'API-Equivalent Cost' : 'Token Volume'} over ${windowKey}${sourceFilter ? ` (${sourceFilter})` : ''}` }),
+          jsx('div', { style: { fontWeight: 600 }, children: `${metric === 'cost' ? 'API-Equivalent Cost' : 'Token Volume'} over ${rangeLabel}${sourceFilter ? ` (${sourceFilter})` : ''}` }),
           jsx('div', { className: 'al-faint', children: `Peak: ${metric === 'cost' ? formatUsd(maxVal) : formatCompactTokens(maxVal)}` })
         ] }),
         buckets.length ? jsxs('div', { children: [
@@ -1365,7 +1413,7 @@ function AnalyticsSection({ ctx, runtime, scope, safe, enabled }) {
       jsxs('div', { children: [
         jsxs('div', { className: 'al-section-head', children: [
           jsx('h2', { className: 'al-h2', children: 'Usage by Model' }),
-          jsx('div', { className: 'al-faint', children: `${byModel.length} model(s) in ${windowKey}` })
+          jsx('div', { className: 'al-faint', children: `${byModel.length} model(s) in ${rangeLabel}` })
         ] }),
         byModel.length ? jsx('div', { className: 'al-table-wrap', children: jsxs('table', { className: 'al-table', children: [
           jsx('thead', { children: jsxs('tr', { children: [

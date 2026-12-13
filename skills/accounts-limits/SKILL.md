@@ -5,7 +5,7 @@ description: Use when checking machine accounts, limits, 90d cost/tokens, or poo
 
 # Accounts & Limits Operator Skill
 
-Discover active AI subscriptions and accounts on the current machine, inspect live 5-hour/weekly quota limits, run 24h/7d/30d/90d cost & token analytics across local tools, and configure weighted pooling splits without touching or printing raw credentials.
+Discover active AI subscriptions and accounts on the current machine, inspect live 5-hour/weekly quota limits, run `24h`/`7d`/`30d`/`90d`/`ytd`/`custom` cost & token analytics across local tools, and configure weighted pooling splits without touching or printing raw credentials.
 
 ## When to Use
 - User asks what AI subscriptions, profiles, or accounts are configured on this machine or VPS.
@@ -27,8 +27,10 @@ Run the bundled helper script from this skill directory (replace `<SKILL_DIR>` w
 # 1. Full machine inventory (linked subscriptions, pool ratios, + 30d usage across all local tools)
 python3 <SKILL_DIR>/scripts/accounts_usage_cli.py inventory --window 30d
 
-# 2. 90-day cost, token, cache hit rate & model breakdown (windows: 24h, 7d, 30d, 90d)
+# 2. Cost, token, cache hit rate & model breakdown (windows: 24h, 7d, 30d, 90d, ytd, custom)
 python3 <SKILL_DIR>/scripts/accounts_usage_cli.py analytics --window 90d
+python3 <SKILL_DIR>/scripts/accounts_usage_cli.py analytics --window ytd
+python3 <SKILL_DIR>/scripts/accounts_usage_cli.py analytics --window custom --start-date 2026-10-01 --end-date 2026-12-13
 
 # Filter analytics to one local tool (hermes, codex, claude, opencode, pi, grok, antigravity)
 python3 <SKILL_DIR>/scripts/accounts_usage_cli.py analytics --window 30d --source codex

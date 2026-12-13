@@ -238,17 +238,68 @@
    if (result.session) lines.push(`mode: resumed session ${result.session}`);
 --- a/codex-stall-supervisor.py
 +++ b/codex-stall-supervisor.py
-@@ -86,4 +86,6 @@
+@@ -12,10 +12,11 @@
+ 
+ Example (queue scripts call this once per task, sequentially):
+   python3 -I codex-stall-supervisor.py --name 21-fix --brief ISSUED-21.md \
+-      --cd /path/to/worktree --account B --out-root /root/work/runs/batch \
+-      --continue-brief DELTA-CONTINUE-AFTER-STALL.md [--session <threadId>] \
++      --cd /path/to/worktree --out-root /root/work/runs/batch \
++      --continue-brief DELTA-CONTINUE-AFTER-STALL.md [--account auto|A|B] [--session <threadId>] \
+       [--extra=--network-access] [--effort medium] [--stall-min 10]
+-  (pass dash-leading values as --extra=..., argparse rejects --extra "--flag";
++  (default --account auto lets relay.mjs resolve B-first and auto-failover B -> B -> A;
++   pass dash-leading values as --extra=..., argparse rejects --extra "--flag";
+    use --max-restarts 0 for jobs that spend live provider calls)
+ """
+ import argparse, json, os, signal, subprocess, sys, time
+@@ -58,7 +59,7 @@
+     ap.add_argument("--brief", required=True)
+     ap.add_argument("--continue-brief", required=True)
+     ap.add_argument("--cd", required=True)
+-    ap.add_argument("--account", required=True, choices=["A", "B"])
++    ap.add_argument("--account", default="auto", choices=["auto", "A", "B"])
+     ap.add_argument("--out-root", required=True)
+     ap.add_argument("--session")
+     ap.add_argument("--model", default="gpt-6.2-sol")
+@@ -70,21 +71,27 @@
+     a = ap.parse_args()
+ 
+     session, brief = a.session, a.brief
++    pinned_account = None if a.account == "auto" else a.account
+     for attempt in range(a.max_restarts + 1):
+         stamp = time.strftime("%H%M%S")  # unique out-dir: never reuse a dir holding a late result.json
+-        out = Path(a.out_root) / (f"{a.name}-{a.account}-{stamp}" if attempt == 0 else f"{a.name}-{a.account}-r{attempt}-{stamp}")
+-        cmd = ["node", RELAY, "--brief", brief, "--cd", a.cd, "--account", a.account,
++        tag = pinned_account or "auto"
++        out = Path(a.out_root) / (f"{a.name}-{tag}-{stamp}" if attempt == 0 else f"{a.name}-{tag}-r{attempt}-{stamp}")
++        cmd = ["node", RELAY, "--brief", brief, "--cd", a.cd,
+                "--model", a.model, "--effort", a.effort, "--timeout", a.timeout, "--out-dir", str(out)]
++        if pinned_account:
++            cmd += ["--account", pinned_account]
+         cmd += a.extra.split()
+         if session:
+             cmd += ["--session", session]
+             if "--read-only" not in a.extra and "--sandbox" not in a.extra:
+                 cmd += ["--sandbox", "workspace-write"]
+-        log(f"start {out.name} session={session or 'new'}")
++        log(f"start {out.name} account={tag} session={session or 'new'}")
+         proc = subprocess.Popen(cmd, start_new_session=True)
+         events, pos, last_work, stalled = out / "events.jsonl", 0, time.time(), False
          while proc.poll() is None:
              time.sleep(30)
 +            if proc.poll() is not None:
 +                break
              pos, saw, tid = scan(events, pos)
              session = tid or session
-@@ -105,10 +107,14 @@
+             if saw:
+@@ -104,12 +111,18 @@
+         try:
              res = json.loads((out / "result.json").read_text())
              status, session = res.get("status"), res.get("threadId") or session
 -            relay_stalled = proc.returncode == 124 and bool(res.get("firstResponseStalls"))
++            if session and pinned_account is None and res.get("accountSlot") in ("A", "B"):
++                pinned_account = res["accountSlot"]
 +            relay_stalled = (proc.returncode == 124 or res.get("unsafeReplay") is True) and bool(res.get("firstResponseStalls"))
          except (OSError, ValueError):
              pass
@@ -263,3 +314,4 @@
 +            return proc.returncode or (0 if status == "completed" else 1)
          if session:
              brief = a.continue_brief
+     log("max restarts reached; giving up")
