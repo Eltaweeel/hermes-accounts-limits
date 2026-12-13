@@ -534,9 +534,14 @@ def discover_source_locations(
 # Per-source parsers -> hourly UTC buckets: {hour_utc: {model: stats}}
 # ---------------------------------------------------------------------------
 
-def _parse_hermes_db(db_path: Path) -> dict[str, dict[str, dict[str, Any]]]:
-    """Read numeric usage counters from Hermes state.db (never reads message text)."""
+def _parse_hermes_db_detailed(
+    db_path: Path,
+) -> tuple[dict[str, dict[str, dict[str, Any]]], dict[str, dict[str, dict[str, dict[str, Any]]]]]:
+    """Read numeric usage counters + billing_provider slugs from Hermes state.db (never reads message text)."""
     hourly: dict[str, dict[str, dict[str, Any]]] = defaultdict(lambda: defaultdict(_empty_stats))
+    by_provider_hourly: dict[str, dict[str, dict[str, dict[str, Any]]]] = defaultdict(
+        lambda: defaultdict(lambda: defaultdict(_empty_stats))
+    )
     uri = f'file:{db_path}?mode=ro'
     con = sqlite3.connect(uri, uri=True, timeout=2.0)
     try:
@@ -553,19 +558,23 @@ def _parse_hermes_db(db_path: Path) -> dict[str, dict[str, dict[str, Any]]]:
             has_reasoning = 'reasoning_tokens' in cols
             has_cost = 'estimated_cost_usd' in cols
             has_calls = 'call_count' in cols
+            has_api_calls = 'api_call_count' in cols
+            has_provider = 'billing_provider' in cols
             first_col = 'first_seen' if has_first_seen else ('recorded_at' if has_recorded_at else 'NULL')
             last_col = 'last_seen' if has_last_seen else ('recorded_at' if has_recorded_at else first_col)
+            calls_col = 'call_count' if has_calls else ('api_call_count' if has_api_calls else '1')
             q = (
                 f'SELECT session_id, model, {first_col}, {last_col}, input_tokens, output_tokens, '
                 + ('cache_read_tokens' if has_cache_read else '0') + ', '
                 + ('cache_write_tokens' if has_cache_write else '0') + ', '
                 + ('reasoning_tokens' if has_reasoning else '0') + ', '
                 + ('estimated_cost_usd' if has_cost else '0.0') + ', '
-                + ('call_count' if has_calls else '1')
+                + calls_col + ', '
+                + ('billing_provider' if has_provider else 'NULL')
                 + ' FROM session_model_usage'
             )
             for row in cur.execute(q).fetchall():
-                sid, model, first_s, last_s, inp, out, cr, cw, reas, cost, calls = row
+                sid, model, first_s, last_s, inp, out, cr, cw, reas, cost, calls, bprov = row
                 ts = _parse_ts(last_s) or _parse_ts(first_s)
                 if ts is None:
                     continue
@@ -580,7 +589,8 @@ def _parse_hermes_db(db_path: Path) -> dict[str, dict[str, dict[str, Any]]]:
                     covered_sessions.add(str(sid))
                 hk = _hour_key_utc(ts)
                 mk = normalize_model_name(str(model or 'unknown'))
-                _add_stats(hourly[hk][mk], {
+                prov = str(bprov or '').strip().lower() or 'unattributed'
+                stats_row = {
                     'input_tokens': inp_i,
                     'cached_input_tokens': cr_i,
                     'cache_creation_tokens': cw_i,
@@ -588,7 +598,9 @@ def _parse_hermes_db(db_path: Path) -> dict[str, dict[str, dict[str, Any]]]:
                     'reasoning_tokens': reas_i,
                     'recorded_cost_usd': max(0.0, float(cost or 0.0)),
                     'turns': max(1, int(calls or 1)),
-                })
+                }
+                _add_stats(hourly[hk][mk], stats_row)
+                _add_stats(by_provider_hourly[hk][prov][mk], stats_row)
         if 'sessions' in tables:
             cols = {row[1] for row in cur.execute('PRAGMA table_info(sessions)').fetchall()}
             if {'id', 'model', 'started_at', 'input_tokens', 'output_tokens'}.issubset(cols):
@@ -597,6 +609,7 @@ def _parse_hermes_db(db_path: Path) -> dict[str, dict[str, dict[str, Any]]]:
                 has_reas = 'reasoning_tokens' in cols
                 has_cost = 'estimated_cost_usd' in cols
                 has_ended = 'ended_at' in cols
+                has_provider = 'billing_provider' in cols
                 q = (
                     'SELECT id, model, started_at, '
                     + ('ended_at' if has_ended else 'started_at') + ', '
@@ -604,11 +617,12 @@ def _parse_hermes_db(db_path: Path) -> dict[str, dict[str, dict[str, Any]]]:
                     + ('cache_read_tokens' if has_cr else '0') + ', '
                     + ('cache_write_tokens' if has_cw else '0') + ', '
                     + ('reasoning_tokens' if has_reas else '0') + ', '
-                    + ('estimated_cost_usd' if has_cost else '0.0')
+                    + ('estimated_cost_usd' if has_cost else '0.0') + ', '
+                    + ('billing_provider' if has_provider else 'NULL')
                     + ' FROM sessions WHERE (input_tokens > 0 OR output_tokens > 0)'
                 )
                 for row in cur.execute(q).fetchall():
-                    sid, model, started_s, ended_s, inp, out, cr, cw, reas, cost = row
+                    sid, model, started_s, ended_s, inp, out, cr, cw, reas, cost, bprov = row
                     if sid and str(sid) in covered_sessions:
                         continue
                     ts = _parse_ts(ended_s) or _parse_ts(started_s)
@@ -621,7 +635,8 @@ def _parse_hermes_db(db_path: Path) -> dict[str, dict[str, dict[str, Any]]]:
                     reas_i = max(0, int(reas or 0))
                     hk = _hour_key_utc(ts)
                     mk = normalize_model_name(str(model or 'unknown'))
-                    _add_stats(hourly[hk][mk], {
+                    prov = str(bprov or '').strip().lower() or 'unattributed'
+                    stats_row = {
                         'input_tokens': inp_i,
                         'cached_input_tokens': cr_i,
                         'cache_creation_tokens': cw_i,
@@ -629,10 +644,21 @@ def _parse_hermes_db(db_path: Path) -> dict[str, dict[str, dict[str, Any]]]:
                         'reasoning_tokens': reas_i,
                         'recorded_cost_usd': max(0.0, float(cost or 0.0)),
                         'turns': 1,
-                    })
+                    }
+                    _add_stats(hourly[hk][mk], stats_row)
+                    _add_stats(by_provider_hourly[hk][prov][mk], stats_row)
     finally:
         con.close()
-    return {hk: dict(models) for hk, models in hourly.items()}
+    return (
+        {hk: dict(models) for hk, models in hourly.items()},
+        {hk: {p: dict(models) for p, models in provs.items()} for hk, provs in by_provider_hourly.items()},
+    )
+
+
+def _parse_hermes_db(db_path: Path) -> dict[str, dict[str, dict[str, Any]]]:
+    """Read numeric usage counters from Hermes state.db (never reads message text)."""
+    hourly, _ = _parse_hermes_db_detailed(db_path)
+    return hourly
 
 
 def _parse_codex_jsonl(path: Path) -> dict[str, dict[str, dict[str, Any]]]:
@@ -1006,10 +1032,93 @@ def _prune_cache_entries(
         for hk in list(hourly.keys()):
             if hk < cutoff_hour:
                 hourly.pop(hk, None)
+        by_prov = entry.get('by_provider_hourly')
+        if isinstance(by_prov, dict):
+            for hk in list(by_prov.keys()):
+                if hk < cutoff_hour:
+                    by_prov.pop(hk, None)
         if not hourly and entry.get('archived'):
             to_delete.append(fkey)
     for fkey in to_delete:
         cache_files.pop(fkey, None)
+
+
+_KNOWN_PROVIDER_LABELS: dict[str, str] = {
+    'openai-codex': 'OpenAI Codex',
+    'anthropic': 'Anthropic',
+    'openrouter': 'OpenRouter',
+    'ollama-cloud': 'Ollama Cloud',
+    'antigravity-subscription-directsdk': 'Antigravity Subscription DirectSDK',
+    'claude-subscription-directsdk-experimental': 'Claude Code (subscription)',
+    'google-ai-ultra': 'Google AI Ultra plan',
+    'gemini': 'Gemini API key',
+    'unattributed': 'Hermes (unattributed)',
+}
+
+
+def _discover_installed_hermes_providers(hermes_home: Path | str | None = None) -> dict[str, dict[str, Any]]:
+    """Discover installed Hermes model-provider plugins & linked credential-pool providers (public APIs only)."""
+    found: dict[str, dict[str, Any]] = {}
+    try:
+        from providers import list_providers, provider_source
+        from providers.base import ProviderProfile
+        for prof in list_providers():
+            slug = str(getattr(prof, 'name', '') or '').strip().lower()
+            if not slug:
+                continue
+            try:
+                src = provider_source(slug)
+            except Exception:
+                src = None
+            if src != 'user':
+                continue
+            display = str(getattr(prof, 'display_name', '') or '').strip() or _KNOWN_PROVIDER_LABELS.get(slug) or slug
+            found[slug] = {
+                'id': slug,
+                'label': display,
+                'installed': True,
+                'plugin_source': src,
+                'has_usage_hook': type(prof).fetch_account_usage is not ProviderProfile.fetch_account_usage,
+            }
+    except Exception:
+        pass
+    try:
+        from agent.credential_pool import read_credential_pool
+        raw_pool = read_credential_pool()
+        if isinstance(raw_pool, dict):
+            for prov, rows in raw_pool.items():
+                slug = str(prov or '').strip().lower()
+                if not slug or not isinstance(rows, list) or not rows:
+                    continue
+                if slug not in found:
+                    found[slug] = {
+                        'id': slug,
+                        'label': _KNOWN_PROVIDER_LABELS.get(slug) or slug,
+                        'installed': True,
+                        'plugin_source': 'credential_pool',
+                        'has_usage_hook': slug in ('openai-codex', 'anthropic', 'openrouter'),
+                    }
+    except Exception:
+        pass
+    return found
+
+
+def _provider_display_label(slug: str, discovered: dict[str, dict[str, Any]]) -> str:
+    clean = str(slug or '').strip().lower() or 'unattributed'
+    if clean in discovered and discovered[clean].get('label'):
+        return str(discovered[clean]['label'])
+    if clean in _KNOWN_PROVIDER_LABELS:
+        return _KNOWN_PROVIDER_LABELS[clean]
+    try:
+        from providers import get_provider_profile
+        prof = get_provider_profile(clean)
+        if prof is not None:
+            disp = str(getattr(prof, 'display_name', '') or '').strip()
+            if disp:
+                return disp
+    except Exception:
+        pass
+    return clean.replace('-', ' ').replace('_', ' ').title()
 
 
 def refresh_and_load_cache(
@@ -1059,8 +1168,10 @@ def refresh_and_load_cache(
                 existing = cache_files.get(fkey)
                 mtime_ns = int(getattr(st, 'st_mtime_ns', int(st.st_mtime * 1e9)))
                 size = int(st.st_size)
+                needs_prov_upgrade = (kind == 'hermes_db') and (not isinstance(existing, dict) or not isinstance(existing.get('by_provider_hourly'), dict))
                 if (
                     not force_refresh
+                    and not needs_prov_upgrade
                     and isinstance(existing, dict)
                     and existing.get('mtime_ns') == mtime_ns
                     and existing.get('size') == size
@@ -1070,14 +1181,25 @@ def refresh_and_load_cache(
                         existing['archived'] = False
                         dirty = True
                     continue
-                hourly = _parse_file_by_kind(path, kind)
-                cache_files[fkey] = {
-                    'source': src_id,
-                    'mtime_ns': mtime_ns,
-                    'size': size,
-                    'archived': False,
-                    'hourly': hourly,
-                }
+                if kind == 'hermes_db':
+                    hourly, by_provider_hourly = _parse_hermes_db_detailed(path)
+                    cache_files[fkey] = {
+                        'source': src_id,
+                        'mtime_ns': mtime_ns,
+                        'size': size,
+                        'archived': False,
+                        'hourly': hourly,
+                        'by_provider_hourly': by_provider_hourly,
+                    }
+                else:
+                    hourly = _parse_file_by_kind(path, kind)
+                    cache_files[fkey] = {
+                        'source': src_id,
+                        'mtime_ns': mtime_ns,
+                        'size': size,
+                        'archived': False,
+                        'hourly': hourly,
+                    }
                 dirty = True
 
         # Retain previously scanned files that were rotated/pruned on disk (e.g. Claude 30-day cleanup)
@@ -1124,6 +1246,7 @@ def build_usage_summary(
     end_date: str | None = None,
     tz: str | None = None,
     source_filter: str | None = None,
+    provider_filter: str | None = None,
     refresh: bool = False,
     now_ts: float | None = None,
 ) -> dict[str, Any]:
@@ -1197,6 +1320,10 @@ def build_usage_summary(
     filter_mode = mfilter['mode']
     filter_set = {m.lower() for m in mfilter['models']}
     src_filter_clean = source_filter.strip().lower() if isinstance(source_filter, str) and source_filter.strip() else None
+    prov_filter_clean = provider_filter.strip().lower() if isinstance(provider_filter, str) and provider_filter.strip() else None
+    if prov_filter_clean == 'all':
+        prov_filter_clean = None
+    discovered_providers = _discover_installed_hermes_providers(hermes_home)
 
     def _apply_alias_and_filter(raw_model: str) -> str | None:
         mapped = aliases.get(raw_model) or aliases.get(normalize_model_name(raw_model)) or raw_model
@@ -1218,11 +1345,14 @@ def build_usage_summary(
         }
         for bk in bucket_keys
     }
-    model_acc: dict[str, dict[str, Any]] = defaultdict(lambda: {**_empty_stats(), 'cost_usd': 0.0, 'sources': set(), 'pricing_source': 'default'})
+    model_acc: dict[str, dict[str, Any]] = defaultdict(lambda: {**_empty_stats(), 'cost_usd': 0.0, 'sources': set(), 'providers': set(), 'pricing_source': 'default'})
     source_acc: dict[str, dict[str, Any]] = {
         sid: {**_empty_stats(), 'cost_usd': 0.0, 'last_hour_utc': None, 'archived_files': 0}
         for sid in SOURCE_META
     }
+    provider_acc: dict[str, dict[str, Any]] = defaultdict(
+        lambda: {**_empty_stats(), 'cost_usd': 0.0, 'last_hour_utc': None, 'models': set()}
+    )
     totals = {**_empty_stats(), 'cost_usd': 0.0}
     unpriced_models: set[str] = set()
 
@@ -1240,14 +1370,88 @@ def build_usage_summary(
             continue
         if not cfg['enabled_sources'].get(src_id, True):
             continue
+        # Always aggregate Hermes by_provider_hourly across active Hermes DB(s) so
+        # the provider plugin cards remain populated even when filtered.
+        by_prov_hourly = entry.get('by_provider_hourly') if src_id == 'hermes' else None
+        if isinstance(by_prov_hourly, dict):
+            for hk_utc, prov_map in by_prov_hourly.items():
+                if hk_utc < since_utc_hour or hk_utc > until_utc_hour:
+                    continue
+                if resolution == 'hourly':
+                    bk_p = hk_utc
+                else:
+                    try:
+                        dt_utc_p = datetime.strptime(hk_utc, '%Y-%m-%dT%H').replace(tzinfo=timezone.utc)
+                        bk_p = dt_utc_p.astimezone(tz_obj).date().isoformat()
+                    except ValueError:
+                        continue
+                if bk_p not in bucket_set or not isinstance(prov_map, dict):
+                    continue
+                for p_slug, p_models in prov_map.items():
+                    if not isinstance(p_models, dict):
+                        continue
+                    clean_p = str(p_slug or '').strip().lower() or 'unattributed'
+                    for raw_model, st in p_models.items():
+                        if not isinstance(st, dict):
+                            continue
+                        model_name = _apply_alias_and_filter(str(raw_model))
+                        if model_name is None:
+                            continue
+                        inp = int(st.get('input_tokens', 0) or 0)
+                        cr = int(st.get('cached_input_tokens', 0) or 0)
+                        cw = int(st.get('cache_creation_tokens', 0) or 0)
+                        out = int(st.get('output_tokens', 0) or 0)
+                        reas = int(st.get('reasoning_tokens', 0) or 0)
+                        rec_cost = float(st.get('recorded_cost_usd', 0.0) or 0.0)
+                        turns = int(st.get('turns', 0) or 0)
+                        if inp + cr + cw + out == 0:
+                            continue
+                        cost_usd, pricing_src = compute_cost_usd(
+                            model_name,
+                            input_tokens=inp,
+                            cached_input_tokens=cr,
+                            cache_creation_tokens=cw,
+                            output_tokens=out,
+                            custom_pricing=custom_pricing,
+                            recorded_cost_usd=rec_cost,
+                        )
+                        p_delta = {
+                            'input_tokens': inp,
+                            'cached_input_tokens': cr,
+                            'cache_creation_tokens': cw,
+                            'output_tokens': out,
+                            'reasoning_tokens': reas,
+                            'recorded_cost_usd': rec_cost,
+                            'turns': turns,
+                        }
+                        pa = provider_acc[clean_p]
+                        _add_stats(pa, p_delta)
+                        pa['cost_usd'] += cost_usd
+                        pa['models'].add(model_name)
+                        if pa['last_hour_utc'] is None or hk_utc > pa['last_hour_utc']:
+                            pa['last_hour_utc'] = hk_utc
+                        if not prov_filter_clean or clean_p == prov_filter_clean:
+                            model_acc[model_name]['providers'].add(clean_p)
         if src_filter_clean and src_filter_clean != 'all' and src_id != src_filter_clean:
+            continue
+        if prov_filter_clean and src_id != 'hermes':
             continue
         if entry.get('archived'):
             source_acc[src_id]['archived_files'] += 1
-        hourly = entry.get('hourly')
-        if not isinstance(hourly, dict):
-            continue
-        for hk_utc, models_map in hourly.items():
+        if prov_filter_clean:
+            if not isinstance(by_prov_hourly, dict):
+                continue
+            hourly_iter = [
+                (hk_u, (pmap.get(prov_filter_clean) or {}))
+                for hk_u, pmap in by_prov_hourly.items()
+                if isinstance(pmap, dict) and prov_filter_clean in pmap
+            ]
+        else:
+            hourly = entry.get('hourly')
+            if not isinstance(hourly, dict):
+                continue
+            hourly_iter = list(hourly.items())
+        for hk_utc, models_map in hourly_iter:
             if hk_utc < since_utc_hour or hk_utc > until_utc_hour:
                 continue
             if resolution == 'hourly':
@@ -1364,10 +1568,13 @@ def build_usage_summary(
     by_model_out: list[dict[str, Any]] = []
     for model_name, m in model_acc.items():
         mtok = m['input_tokens'] + m['cached_input_tokens'] + m['cache_creation_tokens'] + m['output_tokens']
+        if mtok == 0 and m['turns'] == 0:
+            continue
         rates, _ = lookup_model_pricing(model_name, custom_pricing)
         by_model_out.append({
             'model': model_name,
             'sources': sorted(m['sources']),
+            'providers': sorted(m['providers']),
             'cost_usd': round(m['cost_usd'], 4),
             'total_tokens': mtok,
             'input_tokens': m['input_tokens'],
@@ -1386,6 +1593,52 @@ def build_usage_summary(
             } if rates is not None else None,
         })
     by_model_out.sort(key=lambda r: (-r['cost_usd'], -r['total_tokens'], r['model']))
+
+    by_provider_out: list[dict[str, Any]] = []
+    all_provider_slugs = set(provider_acc.keys()) | set(discovered_providers.keys())
+    for slug in sorted(all_provider_slugs):
+        pa = provider_acc.get(slug)
+        dmeta = discovered_providers.get(slug) or {}
+        if pa is not None:
+            ptok = pa['input_tokens'] + pa['cached_input_tokens'] + pa['cache_creation_tokens'] + pa['output_tokens']
+            by_provider_out.append({
+                'id': slug,
+                'label': _provider_display_label(slug, discovered_providers),
+                'installed': bool(dmeta.get('installed')),
+                'plugin_source': dmeta.get('plugin_source'),
+                'has_usage_hook': bool(dmeta.get('has_usage_hook')),
+                'cost_usd': round(pa['cost_usd'], 4),
+                'total_tokens': ptok,
+                'input_tokens': pa['input_tokens'],
+                'cached_input_tokens': pa['cached_input_tokens'],
+                'cache_creation_tokens': pa['cache_creation_tokens'],
+                'output_tokens': pa['output_tokens'],
+                'reasoning_tokens': pa['reasoning_tokens'],
+                'cache_hit_rate': _calc_cache_hit(pa['input_tokens'], pa['cached_input_tokens']),
+                'turns': pa['turns'],
+                'models_count': len(pa['models']),
+                'last_activity_utc': (pa['last_hour_utc'] + ':00:00Z') if pa['last_hour_utc'] else None,
+            })
+        elif dmeta.get('installed'):
+            by_provider_out.append({
+                'id': slug,
+                'label': _provider_display_label(slug, discovered_providers),
+                'installed': True,
+                'plugin_source': dmeta.get('plugin_source'),
+                'has_usage_hook': bool(dmeta.get('has_usage_hook')),
+                'cost_usd': 0.0,
+                'total_tokens': 0,
+                'input_tokens': 0,
+                'cached_input_tokens': 0,
+                'cache_creation_tokens': 0,
+                'output_tokens': 0,
+                'reasoning_tokens': 0,
+                'cache_hit_rate': None,
+                'turns': 0,
+                'models_count': 0,
+                'last_activity_utc': None,
+            })
+    by_provider_out.sort(key=lambda r: (-r['cost_usd'], -r['total_tokens'], not r['installed'], r['id']))
 
     by_source_out: list[dict[str, Any]] = []
     for sid, meta in SOURCE_META.items():
@@ -1438,10 +1691,12 @@ def build_usage_summary(
         'scan_duration_ms': scan_ms,
         'retention_days': cfg['retention_days'],
         'retention_clipped': retention_clipped,
+        'provider_filter': prov_filter_clean,
         'totals': totals_out,
         'buckets': buckets_out,
         'by_model': by_model_out,
         'by_source': by_source_out,
+        'by_provider': by_provider_out,
         'unpriced_models': sorted(unpriced_models),
         'config': cfg,
     }

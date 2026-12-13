@@ -761,3 +761,32 @@ test('Analytics supports YTD and Custom date range picker with validation and re
   const badQ=[...h.queries].reverse().find(q=>q.queryKey.includes('analytics-summary')&&q.queryKey.includes('custom'));
   assert.equal(badQ.enabled,false,'disables query when start_date > end_date');
 });
+
+test('Analytics renders Hermes Subscriptions & Provider Plugins cards and filters by provider',async()=>{
+  const h=await load();
+  const baseSummary={
+    window:'30d',start_date:'2026-11-15',end_date:'2026-12-14',days_in_range:30,time_zone:'UTC',retention_days:92,retention_clipped:false,
+    totals:{cost_usd:1005.64,total_tokens:1533906530,input_tokens:1000000,cached_input_tokens:500000,cache_creation_tokens:0,output_tokens:33906530,cache_hit_rate:33.3,turns:8210,usage_status:'complete'},
+    buckets:[{key:'2026-12-14',label:'Dec 14',cost_usd:1005.64,total_tokens:1533906530,input_tokens:1000000,cached_input_tokens:500000,turns:8210}],
+    by_source:[{id:'hermes',label:'Hermes Agent',installed:true,enabled:true,files_scanned:1,cost_usd:1005.64,total_tokens:1533906530,turns:8210}],
+    by_provider:[
+      {id:'claude-subscription-directsdk-experimental',label:'Claude Code (subscription)',installed:true,cost_usd:769.93,total_tokens:1147223049,cache_hit_rate:88.2,turns:4715,models_count:2},
+      {id:'antigravity-subscription-directsdk',label:'Antigravity Subscription DirectSDK',installed:true,cost_usd:235.71,total_tokens:386683481,cache_hit_rate:61.5,turns:3495,models_count:2},
+    ],
+    by_model:[],unpriced_models:[]
+  };
+  h.setAnalyticsSummary({data:baseSummary,isError:false,isLoading:false,isFetching:false});
+  const tree1=h.render('routes');
+  nodes(tree1).find(n=>n.props['data-view-tab']==='analytics').props.onClick();
+  const tree2=h.render('routes');
+  const claudeCard=nodes(tree2).find(n=>n.props['data-provider-card']==='claude-subscription-directsdk-experimental');
+  const agyCard=nodes(tree2).find(n=>n.props['data-provider-card']==='antigravity-subscription-directsdk');
+  assert.ok(claudeCard&&agyCard,'renders dynamic provider plugin cards in Analytics');
+  claudeCard.props.onClick();
+  h.render('routes');
+  const provQ=[...h.queries].reverse().find(q=>q.queryKey.includes('analytics-summary')&&q.queryKey.includes('claude-subscription-directsdk-experimental'));
+  assert.ok(provQ&&provQ.enabled,'registers provider-filtered analytics query');
+  h.ctx.rest=async(path,opts)=>{h.calls.push([path,opts]);return baseSummary;};
+  await provQ.queryFn();
+  assert.match(h.calls.at(-1)[0],/provider=claude-subscription-directsdk-experimental/);
+});

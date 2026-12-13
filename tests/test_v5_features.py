@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -606,6 +607,125 @@ class UsageAnalyticsTests(unittest.TestCase):
                 cli_out = json.loads(proc.stdout)
                 self.assertEqual(cli_out['window'], 'custom')
                 self.assertEqual(cli_out['days_in_range'], 1)
+
+    def test_antigravity_disabled_five_hour_row_and_eligibility_error(self):
+        AQ = _load_mod('accounts_limits._antigravity_quota_v5_test', DASH / 'antigravity_quota.py')
+        sample = (
+            'Gemini Models\tWeekly Limit Remaining\t83%\t2026-12-20T16:12:00Z\n'
+            'Gemini Models\tFive Hour Limit Remaining\t35%\t2026-12-14T01:10:07Z\n'
+            'Claude and GPT models\tWeekly Limit Remaining\t0%\t2026-12-18T00:05:25Z\n'
+            'Claude and GPT models\tFive Hour Limit Remaining\tdisabled\t\n'
+        )
+        windows = AQ.parse_usage(sample)
+        self.assertEqual(len(windows), 3)
+        self.assertEqual(windows[0]['remaining_percent'], 83.0)
+        self.assertEqual(windows[1]['remaining_percent'], 35.0)
+        self.assertEqual(windows[2]['remaining_percent'], 0.0)
+        self.assertEqual(windows[2]['used_percent'], 100.0)
+
+        reason = AQ._classify_agy_error(1, 'error: Eligibility check failed: Your current account is not eligible for Antigravity.', '')
+        self.assertIn('eligibility/verification', reason.lower())
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            hermes_home = tmp / '.hermes'
+            hermes_home.mkdir()
+            (hermes_home / 'config.yaml').write_text('credential_pool_strategies: {}\n', encoding='utf-8')
+            (hermes_home / 'auth.json').write_text(json.dumps({'credential_pool': {'openai-codex': []}}), encoding='utf-8')
+            slot_a = hermes_home / 'account-controls' / 'antigravity' / 'accounts' / 'A' / '.gemini' / 'antigravity-cli'
+            slot_a.mkdir(parents=True)
+            (slot_a / 'antigravity-oauth-token').write_text('{"token": "placeholder-1234567890"}', encoding='utf-8')
+            ctrl = API.AccountController(home=hermes_home)
+            ctrl.agy.live_home = tmp
+            ctrl.fetch_antigravity = lambda home: (_ for _ in ()).throw(AQ.AntigravityQuotaError(reason))
+            res = ctrl.usage('antigravity-A', refresh=True)
+            self.assertEqual(len(res['accounts']), 1)
+            self.assertFalse(res['accounts'][0]['available'])
+            self.assertEqual(res['accounts'][0]['unavailable_reason'], reason)
+
+    def test_analytics_by_provider_and_dynamic_plugin_limits(self):
+        import sqlite3
+        from types import SimpleNamespace
+        import importlib.util
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            hermes_home = tmp / '.hermes'
+            hermes_home.mkdir()
+            db_path = hermes_home / 'state.db'
+            now_ts = datetime.now(timezone.utc).timestamp()
+            con = sqlite3.connect(db_path)
+            con.execute('''CREATE TABLE session_model_usage (
+                session_id TEXT, model TEXT, billing_provider TEXT,
+                input_tokens INT, output_tokens INT, cache_read_tokens INT,
+                cache_write_tokens INT, reasoning_tokens INT, estimated_cost_usd REAL,
+                api_call_count INT, first_seen REAL, last_seen REAL
+            )''')
+            con.execute(
+                'INSERT INTO session_model_usage VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+                ('s1', 'claude-opus-5-5', 'claude-subscription-directsdk-experimental', 1000, 500, 200, 0, 0, 0.0, 3, now_ts, now_ts),
+            )
+            con.execute(
+                'INSERT INTO session_model_usage VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+                ('s2', 'gemini-4-neon', 'antigravity-subscription-directsdk', 2000, 400, 0, 0, 0, 0.0, 2, now_ts, now_ts),
+            )
+            con.execute(
+                'INSERT INTO session_model_usage VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+                ('s3', 'gpt-6.2-sol', 'openai-codex', 3000, 600, 500, 0, 0, 0.0, 4, now_ts, now_ts),
+            )
+            con.commit()
+            con.close()
+
+            # Full analytics by_provider + provider_filter
+            fake_discovered = {
+                'custom-sub-plugin': {'id': 'custom-sub-plugin', 'label': 'Custom Sub Plugin', 'installed': True, 'plugin_source': 'user', 'has_usage_hook': True},
+            }
+            with mock.patch.object(UA, '_discover_installed_hermes_providers', return_value=fake_discovered):
+                summary = UA.build_usage_summary(hermes_home, user_home=tmp, window='7d', tz='UTC', refresh=True)
+                prov_ids = [p['id'] for p in summary['by_provider']]
+                self.assertIn('claude-subscription-directsdk-experimental', prov_ids)
+                self.assertIn('antigravity-subscription-directsdk', prov_ids)
+                self.assertIn('openai-codex', prov_ids)
+                self.assertIn('custom-sub-plugin', prov_ids)
+
+                filtered = UA.build_usage_summary(
+                    hermes_home, user_home=tmp, window='7d', tz='UTC',
+                    provider_filter='claude-subscription-directsdk-experimental',
+                )
+                self.assertEqual(filtered['provider_filter'], 'claude-subscription-directsdk-experimental')
+                self.assertEqual(filtered['totals']['total_tokens'], 1700)
+                self.assertEqual([m['model'] for m in filtered['by_model']], ['claude-opus-5-5'])
+                # Full by_provider list remains visible when filtered
+                self.assertIn('antigravity-subscription-directsdk', [p['id'] for p in filtered['by_provider']])
+
+            # Catalog plugin_api dynamic plugin discovery & reset_at handling
+            cat_api_path = Path(__file__).resolve().parents[1] / 'catalog' / 'dashboard' / 'plugin_api.py'
+            spec = importlib.util.spec_from_file_location('test_cat_plugin_api_dyn', cat_api_path)
+            assert spec is not None and spec.loader is not None
+            cat_api = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(cat_api)
+            fake_snap = SimpleNamespace(
+                available=True,
+                plan='Pro',
+                unavailable_reason=None,
+                details=('Extra usage: off',),
+                windows=[SimpleNamespace(label='Weekly', used_percent=25.0, reset_at=datetime(2026, 12, 20, 0, 0, tzinfo=timezone.utc))],
+            )
+            snap_dict = cat_api._snapshot_to_dict('custom-sub-plugin', fake_snap)
+            self.assertTrue(snap_dict['ok'])
+            self.assertEqual(snap_dict['windows'][0]['resets_at'], '2026-12-20T00:00:00+00:00')
+            self.assertEqual(snap_dict['details'], ['Extra usage: off'])
+
+            unavail_snap = SimpleNamespace(
+                available=False,
+                plan=None,
+                unavailable_reason='login required',
+                details=(),
+                windows=(),
+            )
+            unavail_dict = cat_api._snapshot_to_dict('claude-subscription-directsdk-experimental', unavail_snap)
+            self.assertFalse(unavail_dict['ok'])
+            self.assertEqual(unavail_dict['error'], 'login required')
 
 
 if __name__ == '__main__':

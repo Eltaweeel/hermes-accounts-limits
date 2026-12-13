@@ -757,15 +757,24 @@ class AccountController:
                     fetch = fetch_account_usage
                 except Exception:
                     fetch = None
-            _, _, rows = self._read()
+            _, auth, rows = self._read()
             rt = _load_runtime_module()
             deduped = rt.dedupe_codex_rows(rows)
             expected_items = deduped['canonical']
             expected = [item['row'] for item in expected_items]
             codex_keys = sorted(item['key'] for item in expected_items)
 
-            # Only auto-query providers that are actually linked on this host/profile.
-            claude_linked = bool(rt.discover_claude_accounts(self.home, default_claude_dir=self.default_claude_dir))
+            # Auto-discover installed Hermes subscription plugins & linked providers.
+            installed_plugins = rt.discover_installed_provider_plugins()
+            plugin_by_name = {p['provider']: p for p in installed_plugins}
+            pool_map = auth.get('credential_pool') if isinstance(auth.get('credential_pool'), dict) else {}
+            claude_pool_rows = pool_map.get('claude-subscription-directsdk-experimental')
+            claude_linked = bool(
+                rt.discover_claude_accounts(self.home, default_claude_dir=self.default_claude_dir)
+                or (isinstance(claude_pool_rows, list) and claude_pool_rows)
+                or 'claude-subscription-directsdk-experimental' in plugin_by_name
+            )
+            claude_uses_setup_token = rt._claude_pool_has_setup_token(auth)
             agy_linked = any(self.agy.saved(k) for k in AGY_KEYS)
             dynamic_usage_keys = list(codex_keys)
             if claude_linked:
@@ -773,8 +782,27 @@ class AccountController:
             if agy_linked:
                 for k in AGY_KEYS:
                     dynamic_usage_keys.append(f'antigravity-{k}')
+            # Extra user-installed Hermes provider plugins with fetch_account_usage hooks
+            # (plus antigravity-subscription-directsdk if installed without multi-slot dirs)
+            extra_plugin_map: dict[str, dict[str, Any]] = {}
+            for pmeta in installed_plugins:
+                slug = pmeta['provider']
+                if not pmeta.get('has_usage_hook'):
+                    continue
+                if slug == 'claude-subscription-directsdk-experimental':
+                    continue
+                if slug == 'antigravity-subscription-directsdk' and agy_linked:
+                    continue
+                extra_plugin_map[slug] = pmeta
+                dynamic_usage_keys.append(slug)
+            for pool_prov, pool_rows in sorted(pool_map.items()):
+                if pool_prov in ('openai-codex', 'claude-subscription-directsdk-experimental') or pool_prov in extra_plugin_map:
+                    continue
+                if isinstance(pool_rows, list) and pool_rows and pool_prov in ('anthropic', 'openrouter'):
+                    extra_plugin_map[pool_prov] = {'provider': pool_prov, 'label': pool_prov, 'has_usage_hook': True}
+                    dynamic_usage_keys.append(pool_prov)
 
-            valid_targets = set(TARGET_KEYS) | set(dynamic_usage_keys)
+            valid_targets = set(TARGET_KEYS) | set(dynamic_usage_keys) | set(extra_plugin_map.keys())
             if account is not None and account not in valid_targets:
                 raise ControlError(422, 'Unknown account.')
 
@@ -789,27 +817,34 @@ class AccountController:
             fingerprint = generation(expected_items)
             cache = self._usage_cache or {}
             # Keep independently fetched accounts; invalidate Codex entries on any
-            # credential/label change without discarding an unrelated Claude entry.
+            # credential/label change without discarding unrelated provider/plugin entries.
             entries = dict(cache.get('entries', {}))
             if cache.get('fingerprint') != fingerprint:
-                entries = {k: v for k, v in entries.items() if k == 'claude' or k.startswith('antigravity')}
+                entries = {k: v for k, v in entries.items() if k == 'claude' or k.startswith('antigravity') or k in extra_plugin_map}
             targets = [account] if account else dynamic_usage_keys
             output = []
             live = self.agy.active()
             for key in targets:
-                is_agy = key.startswith('antigravity')
+                is_agy = key == 'antigravity' or key.startswith('antigravity-')
+                is_extra_plugin = key in extra_plugin_map
                 # 'antigravity' (legacy) = the live account.
                 agy_key = (live if key == 'antigravity' else key.split('-', 1)[1]) if is_agy else None
-                item_match = next((it for it in expected_items if it['key'] == key), None) if not is_agy and key != 'claude' else None
+                item_match = next((it for it in expected_items if it['key'] == key), None) if not is_agy and key != 'claude' and not is_extra_plugin else None
                 row = item_match['row'] if item_match else None
                 label = (
                     row['label'] if row else (
-                        'Claude subscription' if key == 'claude' else
+                        (plugin_by_name.get('claude-subscription-directsdk-experimental') or {}).get('label') or 'Claude subscription' if key == 'claude' else
+                        extra_plugin_map[key]['label'] if is_extra_plugin else
                         'Antigravity subscription (Google account)' if key == 'antigravity' else
                         f"Antigravity {agy_key} ({'main' if agy_key == 'A' else 'secondary'}){' · live' if agy_key == live else ''}" if is_agy else key
                     )
                 )
-                provider = 'antigravity-subscription' if is_agy else 'openai-codex' if key != 'claude' else 'claude-subscription-directsdk-experimental'
+                provider = (
+                    'antigravity-subscription' if is_agy else
+                    'claude-subscription-directsdk-experimental' if key == 'claude' else
+                    key if is_extra_plugin else
+                    'openai-codex'
+                )
                 if is_agy and (agy_key is None or not self.agy.saved(agy_key)):
                     item = {
                         'key': key,
@@ -829,7 +864,7 @@ class AccountController:
                 token = row.get('access_token') if row else None
                 identity = account_identity(row) if row else None
                 cache_key = f'antigravity-{agy_key}' if is_agy else key
-                identity_fields = {'key': key, 'label': label, 'agy_account': agy_key, 'live': agy_key == live} if is_agy else {}
+                identity_fields = {'key': key, 'label': label, 'agy_account': agy_key, 'live': agy_key == live} if is_agy else ({'provider': provider} if is_extra_plugin else {})
                 previous = entries.get(cache_key)
                 age = max(0, time.monotonic() - previous[0]) if previous else None
                 coalesced = bool(refresh and previous and age < 5)
@@ -839,6 +874,7 @@ class AccountController:
                     output.append(item)
                     continue
                 snapshot = None
+                agy_safe_reason = None
                 try:
                     duplicate = row and any(
                         other is not row and (
@@ -859,6 +895,8 @@ class AccountController:
                             snapshot = fetch(provider, read_only=True)
                 except Exception as exc:
                     _log_sanitized_error(f'usage_fetch:{key}', exc)
+                    if is_agy and isinstance(getattr(exc, 'safe_reason', None), str) and exc.safe_reason.strip():
+                        agy_safe_reason = exc.safe_reason.strip()
                 windows = []
                 if snapshot:
                     for window in (snapshot['windows'] if is_agy else snapshot.windows):
@@ -868,24 +906,34 @@ class AccountController:
                         percent = window.used_percent
                         if isinstance(percent, bool) or not isinstance(percent, (int, float)) or not math.isfinite(percent) or not 0 <= percent <= 100:
                             percent = None
+                        reset_dt = getattr(window, 'reset_at', None) or getattr(window, 'resets_at', None)
                         windows.append({
                             'label': window.label,
                             'used_percent': percent,
-                            'resets_at': window.reset_at.isoformat() if window.reset_at else None,
+                            'resets_at': reset_dt.isoformat() if hasattr(reset_dt, 'isoformat') else (reset_dt if isinstance(reset_dt, str) else None),
                             'scope': getattr(window, 'scope', 'account'),
                         })
+                snap_reason = None if is_agy or not snapshot else getattr(snapshot, 'unavailable_reason', None)
+                if isinstance(snap_reason, str) and snap_reason.strip():
+                    snap_reason = snap_reason.strip()[:240]
+                else:
+                    snap_reason = None
+                if key == 'claude' and claude_uses_setup_token and snap_reason and 'no claude subscription login found' in snap_reason.lower():
+                    snap_reason = "Claude setup-token (CLAUDE_CODE_OAUTH_TOKEN) does not expose plan limits. Run 'claude auth login' on this host to view live Claude limits."
                 reason = (
-                    'Antigravity subscription quota unavailable; latest attempt failed. No previous quota is presented as current.'
+                    agy_safe_reason or 'Antigravity subscription quota unavailable; latest attempt failed. No previous quota is presented as current.'
                     if is_agy
-                    else 'Usage unavailable; login may need renewal or the provider may not expose limits.'
+                    else snap_reason or 'Usage unavailable; login may need renewal or the provider may not expose limits.'
                 )
                 available = bool(snapshot and (snapshot['available'] if is_agy else snapshot.available))
+                details = [] if is_agy or not snapshot else [str(d) for d in (getattr(snapshot, 'details', None) or ()) if d]
                 item = {
                     'key': key,
                     'label': label,
                     'available': available,
                     'plan': None if is_agy else snapshot.plan if snapshot else None,
                     'windows': windows,
+                    'details': details,
                     'unavailable_reason': None if available else reason,
                     'fetched_at': snapshot['fetched_at'] if is_agy and snapshot else snapshot.fetched_at.isoformat() if snapshot else now_iso(),
                     **identity_fields,
@@ -1478,7 +1526,7 @@ class AccountController:
             'fetched_at': now_iso(),
         }
 
-    def analytics_summary(self, *, window='30d', tz=None, source=None, refresh=False, start_date=None, end_date=None):
+    def analytics_summary(self, *, window='30d', tz=None, source=None, provider=None, refresh=False, start_date=None, end_date=None):
         self._check_scope()
         ua = _load_analytics_module()
         rt = _load_runtime_module()
@@ -1491,6 +1539,7 @@ class AccountController:
                 end_date=end_date,
                 tz=tz,
                 source_filter=source,
+                provider_filter=provider,
                 refresh=bool(refresh),
             )
         except ValueError as err:
@@ -1795,6 +1844,7 @@ def create_router(controller):
         end_date: str | None = None,
         tz: str | None = None,
         source: str | None = None,
+        provider: str | None = None,
         refresh: bool = False,
     ):
         check_request(request)
@@ -1805,6 +1855,7 @@ def create_router(controller):
             end_date=end_date,
             tz=tz,
             source=source,
+            provider=provider,
             refresh=refresh,
         )
 

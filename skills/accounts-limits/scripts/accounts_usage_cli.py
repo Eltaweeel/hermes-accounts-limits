@@ -213,6 +213,7 @@ def cmd_analytics(args: argparse.Namespace) -> int:
         end_date=args.end_date,
         tz=args.tz,
         source_filter=args.source,
+        provider_filter=getattr(args, 'provider', None),
         refresh=args.refresh,
     )
     tot = summary['totals']
@@ -224,9 +225,15 @@ def cmd_analytics(args: argparse.Namespace) -> int:
         f"  Total Tokens        : {_fmt_tokens(tot['total_tokens'])} (in={_fmt_tokens(tot['input_tokens'])}, out={_fmt_tokens(tot['output_tokens'])})",
         f"  Prompt Cache        : hit={_fmt_pct(tot['cache_hit_rate'])} (read={_fmt_tokens(tot['cached_input_tokens'])}, write={_fmt_tokens(tot['cache_creation_tokens'])})",
         f"  Turns               : {tot['turns']:,}",
-        '',
-        'By Source:',
     ]
+    if summary.get('by_provider'):
+        lines += ['', 'By Hermes Provider / Plugin:']
+        for prov in summary['by_provider']:
+            tag = 'installed' if prov.get('installed') else 'historical'
+            lines.append(
+                f"  - {prov['label']:34s} {_fmt_usd(prov['cost_usd']):>10s}  {_fmt_tokens(prov['total_tokens']):>8s} tok  cache {_fmt_pct(prov['cache_hit_rate']):>6s}  ({prov['turns']:,} turns, {tag})"
+            )
+    lines += ['', 'By Source:']
     for src in summary['by_source']:
         lines.append(
             f"  - {src['label']:16s} {_fmt_usd(src['cost_usd']):>10s}  {_fmt_tokens(src['total_tokens']):>8s} tok  cache {_fmt_pct(src['cache_hit_rate']):>6s}  ({src['turns']:,} turns, {src.get('files_scanned', 0)} files)"
@@ -366,6 +373,7 @@ def build_parser() -> argparse.ArgumentParser:
     an.add_argument('--end-date', default=None, help='End date YYYY-MM-DD (required when --window custom)')
     an.add_argument('--tz', default=None)
     an.add_argument('--source', default=None, help='Filter to one source (hermes, codex, claude, opencode, pi, grok, antigravity)')
+    an.add_argument('--provider', default=None, help='Filter to one Hermes provider/plugin slug (e.g. openai-codex, claude-subscription-directsdk-experimental, antigravity-subscription-directsdk)')
     an.add_argument('--top', type=int, default=15, help='Max models to print in text mode')
     an.add_argument('--refresh', action='store_true')
     an.set_defaults(func=cmd_analytics)

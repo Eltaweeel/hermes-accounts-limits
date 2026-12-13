@@ -253,17 +253,60 @@ def _read_provider_strategy(provider: str) -> str:
     return 'fill_first'
 
 
+def _discover_plugin_providers() -> dict[str, dict[str, Any]]:
+    """Discover user-installed Hermes model-provider plugins via public providers API."""
+    try:
+        from providers import list_providers, provider_source
+        from providers.base import ProviderProfile
+    except Exception:
+        return {}
+    found: dict[str, dict[str, Any]] = {}
+    try:
+        profiles = list_providers()
+    except Exception:
+        return {}
+    for prof in profiles:
+        name = str(getattr(prof, 'name', '') or '').strip()
+        if not name:
+            continue
+        try:
+            src = provider_source(name)
+        except Exception:
+            src = None
+        if src != 'user':
+            continue
+        has_hook = type(prof).fetch_account_usage is not ProviderProfile.fetch_account_usage
+        if not has_hook:
+            continue
+        found[name] = {
+            'provider': name,
+            'display_name': str(getattr(prof, 'display_name', '') or '').strip() or name,
+            'plugin_source': src,
+            'auth_type': getattr(prof, 'auth_type', None),
+            'has_usage_hook': True,
+        }
+    return found
+
+
 def _build_status(home: Path) -> dict[str, Any]:
     pools = _read_public_pools()
+    plugin_provs = _discover_plugin_providers()
     ratios = read_pool_config(home)
+    all_providers = sorted(set(pools.keys()) | set(plugin_provs.keys()))
     providers_out: list[dict[str, Any]] = []
-    for provider in sorted(pools.keys()):
-        accounts = pools[provider]
+    for provider in all_providers:
+        accounts = pools.get(provider) or []
+        pmeta = plugin_provs.get(provider) or {}
+        has_pool = bool(accounts)
         ratio = ratios.get(provider) or normalize_pool_ratio(DEFAULT_WEIGHTED_RATIO)
         providers_out.append({
             'provider': provider,
-            'strategy': _read_provider_strategy(provider),
-            'pool_ratio': ratio,
+            'display_name': pmeta.get('display_name') or provider,
+            'source': 'credential_pool' if has_pool else 'provider_plugin',
+            'has_pool': has_pool,
+            'has_usage_hook': bool(pmeta.get('has_usage_hook') or provider in ('openai-codex', 'anthropic', 'openrouter')),
+            'strategy': _read_provider_strategy(provider) if has_pool else None,
+            'pool_ratio': ratio if has_pool else None,
             'account_count': len(accounts),
             'accounts': accounts,
         })
@@ -290,7 +333,7 @@ def _snapshot_to_dict(provider: str, snap: Any) -> dict[str, Any]:
             used = max(0.0, min(100.0, 100.0 - float(remaining)))
         if remaining is None and used is not None:
             remaining = max(0.0, min(100.0, 100.0 - float(used)))
-        resets_at = getattr(win, 'resets_at', None)
+        resets_at = getattr(win, 'reset_at', None) or getattr(win, 'resets_at', None)
         if hasattr(resets_at, 'isoformat'):
             resets_at = resets_at.isoformat()
         windows_out.append({
@@ -299,12 +342,18 @@ def _snapshot_to_dict(provider: str, snap: Any) -> dict[str, Any]:
             'remaining_percent': round(float(remaining), 1) if remaining is not None else None,
             'resets_at': resets_at,
         })
+    unavail = getattr(snap, 'unavailable_reason', None)
+    unavail_str = str(unavail).strip()[:240] if isinstance(unavail, str) and unavail.strip() else None
+    avail_attr = getattr(snap, 'available', None)
+    ok = bool(avail_attr) if avail_attr is not None else (bool(windows_out) and not unavail_str)
+    details = [str(d) for d in (getattr(snap, 'details', None) or ()) if d]
     return {
         'provider': provider,
         'plan': getattr(snap, 'plan', None),
         'account_label': getattr(snap, 'account_label', None) or getattr(snap, 'label', None),
-        'ok': True,
-        'error': None,
+        'ok': ok,
+        'error': None if ok else (unavail_str or 'No live usage window reported by Hermes'),
+        'details': details,
         'windows': windows_out,
     }
 
@@ -319,6 +368,8 @@ def _fetch_usage_sync(home: Path, refresh: bool = False) -> dict[str, Any]:
                 return cached[1]
 
     pools = _read_public_pools()
+    plugin_provs = _discover_plugin_providers()
+    all_providers = sorted(set(pools.keys()) | set(plugin_provs.keys()))
     results: list[dict[str, Any]] = []
     try:
         from agent.account_usage import describe_fetch_error, fetch_account_usage
@@ -326,7 +377,7 @@ def _fetch_usage_sync(home: Path, refresh: bool = False) -> dict[str, Any]:
         fetch_account_usage = None
         describe_fetch_error = None
 
-    for provider in sorted(pools.keys()):
+    for provider in all_providers:
         if fetch_account_usage is None:
             results.append({'provider': provider, 'ok': False, 'error': 'account_usage API unavailable', 'windows': []})
             continue
@@ -452,6 +503,7 @@ async def get_analytics_summary(
     end_date: str | None = Query(None, pattern=r'^\d{4}-\d{2}-\d{2}$'),
     tz: str = Query('UTC', max_length=64),
     source: str | None = Query(None, max_length=64),
+    provider: str | None = Query(None, max_length=80),
     refresh: bool = Query(False),
 ) -> dict[str, Any]:
     home = _hermes_home()
@@ -465,6 +517,7 @@ async def get_analytics_summary(
             end_date=end_date,
             tz=tz,
             source_filter=source or None,
+            provider_filter=provider or None,
             refresh=refresh,
         )
     except ValueError as err:

@@ -478,7 +478,7 @@ export function analyticsWindowLabel(w, startDate = '', endDate = '') {
   if (w === 'custom') return startDate && endDate ? `${startDate} → ${endDate}` : 'Custom';
   return String(w || '30d');
 }
-function useAnalyticsSummaryQuery(ctx, runtime, scope, { window = '30d', startDate = '', endDate = '', source = '', enabled = false } = {}) {
+function useAnalyticsSummaryQuery(ctx, runtime, scope, { window = '30d', startDate = '', endDate = '', source = '', provider = '', enabled = false } = {}) {
   const missingScope = useValue(runtime.backendMissing ?? runtime.emptyAtom);
   const backendMissing = Boolean(missingScope && missingScope === scopeKey(scope));
   const tz = detectLocalTimeZone();
@@ -486,7 +486,7 @@ function useAnalyticsSummaryQuery(ctx, runtime, scope, { window = '30d', startDa
   const customValid = !isCustom || (Boolean(startDate) && Boolean(endDate) && startDate <= endDate);
   const queryEnabled = allowed(scope) && Boolean(enabled) && !backendMissing && customValid;
   return useQuery({
-    queryKey: ['accounts-limits', scope.connectionId, scope.profile, scope.epoch, 'analytics-summary', window, isCustom ? startDate : '', isCustom ? endDate : '', source || 'all', tz],
+    queryKey: ['accounts-limits', scope.connectionId, scope.profile, scope.epoch, 'analytics-summary', window, isCustom ? startDate : '', isCustom ? endDate : '', source || 'all', provider || 'all', tz],
     enabled: queryEnabled,
     staleTime: 60000,
     refetchOnWindowFocus: false,
@@ -500,6 +500,7 @@ function useAnalyticsSummaryQuery(ctx, runtime, scope, { window = '30d', startDa
         parts.push(`end_date=${encodeURIComponent(endDate)}`);
       }
       if (source) parts.push(`source=${encodeURIComponent(source)}`);
+      if (provider) parts.push(`provider=${encodeURIComponent(provider)}`);
       const data = await ctx.rest(`/analytics/summary?${parts.join('&')}`, { method: 'GET', timeoutMs: 90000 });
       assertCurrent(runtime, scope);
       if (!data || !data.totals || !Array.isArray(data.buckets)) throw new Error('Invalid analytics response.');
@@ -700,6 +701,7 @@ function UsageBlock({ usageKey, account, controls, agy }) {
     expanded ? jsxs('div', { className: 'al-details', children: [
       jsx('span', { children: `Last updated: ${account?.fetched_at ?? 'Unknown'} · Cache age: ${account?.cache_age_seconds ?? 'Unknown'} seconds${account?.refresh_coalesced ? ' · refresh coalesced' : ''}` }),
       jsx('span', { children: agy ? 'Google account subscription quota; not AI Studio/API billing.' : `Plan: ${account?.plan ?? 'Unknown'}` }),
+      ...((account?.details ?? []).map((line, index) => jsx('span', { children: String(line) }, `det-${index}`))),
       ...((account?.windows ?? []).map((window, index) => jsx('span', { children: `${window.label}: resets ${window.resets_at ?? 'Unknown'} (scope ${window.scope ?? 'Unknown'})` }, `d-${index}`)))
     ] }) : null
   ] });
@@ -1267,6 +1269,7 @@ function AnalyticsSection({ ctx, runtime, scope, safe, enabled }) {
   const [customRange, setCustomRange] = useState(() => defaultCustomRange());
   const [metric, setMetric] = useState('cost');
   const [sourceFilter, setSourceFilter] = useState('');
+  const [providerFilter, setProviderFilter] = useState('');
   const [showSettings, setShowSettings] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const client = useQueryClient();
@@ -1278,6 +1281,7 @@ function AnalyticsSection({ ctx, runtime, scope, safe, enabled }) {
     startDate: customRange.startDate,
     endDate: customRange.endDate,
     source: sourceFilter,
+    provider: providerFilter,
     enabled: safe && enabled
   });
   const configQuery = useAnalyticsConfigQuery(ctx, runtime, scope, { enabled: safe && enabled && showSettings });
@@ -1286,6 +1290,7 @@ function AnalyticsSection({ ctx, runtime, scope, safe, enabled }) {
   const totals = data?.totals ?? null;
   const buckets = Array.isArray(data?.buckets) ? data.buckets : [];
   const bySource = Array.isArray(data?.by_source) ? data.by_source : [];
+  const byProvider = Array.isArray(data?.by_provider) ? data.by_provider : [];
   const byModel = Array.isArray(data?.by_model) ? data.by_model : [];
   const unpriced = Array.isArray(data?.unpriced_models) ? data.unpriced_models : [];
   const maxVal = buckets.reduce((acc, b) => Math.max(acc, metric === 'cost' ? Number(b.cost_usd || 0) : Number(b.total_tokens || 0)), 0) || 1;
@@ -1301,9 +1306,10 @@ function AnalyticsSection({ ctx, runtime, scope, safe, enabled }) {
         parts.push(`end_date=${encodeURIComponent(customRange.endDate)}`);
       }
       if (sourceFilter) parts.push(`source=${encodeURIComponent(sourceFilter)}`);
+      if (providerFilter) parts.push(`provider=${encodeURIComponent(providerFilter)}`);
       const fresh = await ctx.rest(`/analytics/summary?${parts.join('&')}`, { method: 'GET', timeoutMs: 90000 });
       if (current(runtime, scope)) {
-        client.setQueryData(['accounts-limits', scope.connectionId, scope.profile, scope.epoch, 'analytics-summary', windowKey, isCustom ? customRange.startDate : '', isCustom ? customRange.endDate : '', sourceFilter || 'all', tz], fresh);
+        client.setQueryData(['accounts-limits', scope.connectionId, scope.profile, scope.epoch, 'analytics-summary', windowKey, isCustom ? customRange.startDate : '', isCustom ? customRange.endDate : '', sourceFilter || 'all', providerFilter || 'all', tz], fresh);
       }
     } catch {
       // Surface via query state on next fetch
@@ -1368,7 +1374,7 @@ function AnalyticsSection({ ctx, runtime, scope, safe, enabled }) {
       ] }),
       jsxs('div', { className: 'al-chart-card', children: [
         jsxs('div', { className: 'al-section-head', style: { marginBottom: 6 }, children: [
-          jsx('div', { style: { fontWeight: 600 }, children: `${metric === 'cost' ? 'API-Equivalent Cost' : 'Token Volume'} over ${rangeLabel}${sourceFilter ? ` (${sourceFilter})` : ''}` }),
+          jsx('div', { style: { fontWeight: 600 }, children: `${metric === 'cost' ? 'API-Equivalent Cost' : 'Token Volume'} over ${rangeLabel}${providerFilter ? ` (${providerFilter})` : sourceFilter ? ` (${sourceFilter})` : ''}` }),
           jsx('div', { className: 'al-faint', children: `Peak: ${metric === 'cost' ? formatUsd(maxVal) : formatCompactTokens(maxVal)}` })
         ] }),
         buckets.length ? jsxs('div', { children: [
@@ -1387,6 +1393,28 @@ function AnalyticsSection({ ctx, runtime, scope, safe, enabled }) {
           ] })
         ] }) : jsx('div', { className: 'al-faint', children: 'No usage buckets recorded in this window.' })
       ] }),
+      byProvider.length ? jsxs('div', { style: { marginBottom: 16 }, children: [
+        jsxs('div', { className: 'al-section-head', children: [
+          jsx('h2', { className: 'al-h2', children: 'Hermes Subscriptions & Provider Plugins' }),
+          providerFilter ? jsx('button', { type: 'button', className: 'al-btn al-ghost', onClick: () => setProviderFilter(''), children: 'Clear provider filter' }) : jsx('div', { className: 'al-faint', children: 'Auto-detected from Hermes plugins & state.db; click a provider to filter.' })
+        ] }),
+        jsx('div', { className: 'al-source-grid', children: byProvider.map(prov => {
+          const pid = prov.id;
+          const active = providerFilter === pid;
+          return jsxs('button', {
+            type: 'button', className: `al-source-card${active ? ' al-active' : ''}`, 'data-provider-card': pid,
+            onClick: () => { setSourceFilter(''); setProviderFilter(active ? '' : pid); },
+            children: [
+              jsxs('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, marginBottom: 4 }, children: [
+                jsx('span', { style: { fontWeight: 600 }, children: prov.label || pid }),
+                jsx(Badge, { tone: prov.turns > 0 ? 'green' : prov.installed ? 'accent' : '', children: prov.turns > 0 ? `${prov.models_count || 0} model(s)` : prov.installed ? 'Plugin installed' : 'Historical' })
+              ] }),
+              jsx('div', { style: { fontWeight: 650, fontSize: 14 }, children: metric === 'cost' ? formatUsd(prov.cost_usd) : formatCompactTokens(prov.total_tokens) }),
+              jsx('div', { className: 'al-faint', children: `${Number(prov.turns || 0).toLocaleString('en-US')} turns · cache ${formatCacheHitRate(prov.cache_hit_rate)}` })
+            ]
+          }, pid);
+        }) })
+      ] }) : null,
       bySource.length ? jsxs('div', { style: { marginBottom: 16 }, children: [
         jsxs('div', { className: 'al-section-head', children: [
           jsx('h2', { className: 'al-h2', children: 'Detected Local Sources on This Machine' }),
@@ -1398,7 +1426,7 @@ function AnalyticsSection({ ctx, runtime, scope, safe, enabled }) {
           const active = sourceFilter === srcId;
           return jsxs('button', {
             type: 'button', className: `al-source-card${active ? ' al-active' : ''}`, 'data-source-card': srcId,
-            onClick: () => setSourceFilter(active ? '' : srcId),
+            onClick: () => { setProviderFilter(''); setSourceFilter(active ? '' : srcId); },
             children: [
               jsxs('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, marginBottom: 4 }, children: [
                 jsx('span', { style: { fontWeight: 600 }, children: src.label || srcId }),
@@ -1484,7 +1512,12 @@ function AccountsPage({ ctx, runtime, scope }) {
     const old = runtime.usageControls.get();
     runtime.usageControls.set(fn(old.key === controlsKey ? old : { key: controlsKey, details: {}, expanded: {} }));
   } };
-  const validRefreshKeys = new Set([...USAGE_KEYS, ...(status.data?.accounts ?? []).map(a => a.key).filter(Boolean)]);
+  const validRefreshKeys = new Set([
+    ...USAGE_KEYS,
+    ...(status.data?.accounts ?? []).map(a => a.key).filter(Boolean),
+    ...(usage.data?.accounts ?? []).map(a => a.key).filter(Boolean),
+    ...(catalogData?.providers ?? []).map(p => p.provider).filter(Boolean),
+  ]);
   const refresh = async account => {
     if (!current(runtime, scope) || (account !== 'all' && !validRefreshKeys.has(account))) return;
     const old = runtime.usageControls.get();
@@ -1600,15 +1633,28 @@ function AccountsPage({ ctx, runtime, scope }) {
             badges: [claudeLinked ? jsx(Badge, { tone: 'green', dot: true, children: 'In use' }, 'use') : jsx(Badge, { children: 'Not linked' }, 'nl')],
             usage: jsx(UsageBlock, { usageKey: 'claude', account: claudeUsage, controls: allControls }) }) })
       ] }) : null,
-      extraProviders.length ? jsxs('section', { className: 'al-section', 'aria-label': 'Other linked providers', children: [
-        jsx('div', { className: 'al-section-head', children: jsx('h2', { className: 'al-h2', children: 'Other linked providers' }) }),
-        jsx('div', { className: 'al-grid', children: extraProviders.map(p => jsx(AccountCard, {
-          letter: shortProviderTag(p.provider).slice(0, 2).toUpperCase(), on: true,
-          title: p.label || p.provider,
-          subtitle: `${p.accounts.length} account(s) auto-detected in auth.json`,
-          badges: [jsx(Badge, { tone: 'green', dot: true, children: 'Linked' }, 'lk')],
-          usage: jsx('div', { className: 'al-faint', children: p.accounts.map(a => `${a.label} (${a.status})`).join(' · ') })
-        }, p.provider)) })
+      extraProviders.length ? jsxs('section', { className: 'al-section', 'aria-label': 'Other linked providers and plugins', children: [
+        jsxs('div', { className: 'al-section-head', children: [
+          jsx('h2', { className: 'al-h2', children: 'Other linked providers & plugins' }),
+          jsx('div', { className: 'al-faint', children: 'Auto-detected from installed Hermes provider plugins and auth.json.' })
+        ] }),
+        jsx('div', { className: 'al-grid', children: extraProviders.map(p => {
+          const pUsage = usageRows.find(r => r.key === p.provider || r.provider === p.provider);
+          const isPlugin = p.kind === 'provider_plugin';
+          const subtitle = isPlugin
+            ? `${p.provider} · installed Hermes provider plugin`
+            : `${(p.accounts ?? []).length} account(s) auto-detected in auth.json`;
+          const showMeters = Boolean(pUsage || p.has_usage_hook);
+          return jsx(AccountCard, {
+            letter: shortProviderTag(p.provider).slice(0, 2).toUpperCase(), on: true,
+            title: p.label || p.provider,
+            subtitle,
+            badges: [jsx(Badge, { tone: 'green', dot: true, children: isPlugin ? 'Plugin' : 'Linked' }, 'lk')],
+            usage: showMeters
+              ? jsx(UsageBlock, { usageKey: p.provider, account: pUsage, controls: allControls })
+              : jsx('div', { className: 'al-faint', children: (p.accounts ?? []).map(a => `${a.label} (${a.status})`).join(' · ') || 'Configured in Hermes' })
+          }, p.provider);
+        }) })
       ] }) : null,
       pinnedSessions.length ? jsxs('section', { className: 'al-section', 'aria-label': 'Per-chat account pins', children: [
         jsxs('div', { className: 'al-section-head', children: [

@@ -1490,6 +1490,55 @@ def _claude_consumer_detected() -> bool:
     return os.environ.get('HERMES_CLAUDE_PIN_CONSUMER', '').strip() == '1'
 
 
+def discover_installed_provider_plugins() -> list[dict[str, Any]]:
+    """Discover user-installed Hermes model-provider plugins via public providers API."""
+    try:
+        from providers import list_providers, provider_source
+        from providers.base import ProviderProfile
+    except Exception:
+        return []
+    out: list[dict[str, Any]] = []
+    try:
+        profiles = list_providers()
+    except Exception:
+        return []
+    for prof in profiles:
+        name = str(getattr(prof, 'name', '') or '').strip()
+        if not name:
+            continue
+        try:
+            src = provider_source(name)
+        except Exception:
+            src = None
+        has_hook = type(prof).fetch_account_usage is not ProviderProfile.fetch_account_usage
+        if src != 'user':
+            continue
+        display = str(getattr(prof, 'display_name', '') or '').strip() or name
+        out.append({
+            'provider': name,
+            'label': display,
+            'plugin_source': src,
+            'auth_type': getattr(prof, 'auth_type', None),
+            'has_usage_hook': has_hook,
+        })
+    out.sort(key=lambda item: item['provider'])
+    return out
+
+
+def _claude_pool_has_setup_token(auth: dict[str, Any]) -> bool:
+    pool_map = auth.get('credential_pool') if isinstance(auth.get('credential_pool'), dict) else {}
+    rows = pool_map.get('claude-subscription-directsdk-experimental')
+    if not isinstance(rows, list):
+        return False
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        raw = str(row.get('api_key') or row.get('access_token') or '')
+        if raw.startswith('sk-ant-oat') or str(row.get('label') or '').lower().startswith('setup-token'):
+            return True
+    return False
+
+
 def discover_all_providers(
     home: Path | str | None = None,
     *,
@@ -1497,13 +1546,16 @@ def discover_all_providers(
     default_claude_dir: Path | None = None,
     config: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Auto-detect every linked Hermes provider and its accounts (metadata only)."""
+    """Auto-detect every linked Hermes provider and installed subscription plugin (metadata only)."""
     base = Path(home) if home is not None else default_hermes_home()
     auth_path = base / 'auth.json'
     auth = _read_json_unlocked(auth_path, {})
     pool_map = auth.get('credential_pool') if isinstance(auth.get('credential_pool'), dict) else {}
+    installed_plugins = discover_installed_provider_plugins()
+    plugin_by_name = {p['provider']: p for p in installed_plugins}
 
     providers_out: list[dict[str, Any]] = []
+    seen_providers: set[str] = set()
 
     # 1. OpenAI Codex (principal-deduped)
     codex_rows = pool_map.get('openai-codex')
@@ -1535,6 +1587,7 @@ def discover_all_providers(
             'accounts': accts,
             'ignored_duplicates': deduped['ignored_duplicates'],
         })
+        seen_providers.add('openai-codex')
 
     # 2. Antigravity (auto-discover all saved slots under antigravity/accounts/*)
     agy_accts: list[dict[str, Any]] = []
@@ -1587,11 +1640,12 @@ def discover_all_providers(
         agy_pin, agy_pool = _agy_consumer_detected(base, config=config)
         providers_out.append({
             'provider': 'antigravity-subscription-directsdk',
-            'label': 'Antigravity (Google)',
+            'label': plugin_by_name.get('antigravity-subscription-directsdk', {}).get('label') or 'Antigravity (Google)',
             'kind': 'isolated_home',
             'mode': agy_mode,
             'active': agy_live,
             'pool_ratio': list(read_pool_ratio(base, 'antigravity-subscription-directsdk')),
+            'has_usage_hook': True,
             'capabilities': {
                 'pin': agy_pin and len(agy_accts) >= 1,
                 'pool': agy_pool and len(agy_accts) >= 2,
@@ -1599,37 +1653,58 @@ def discover_all_providers(
             },
             'accounts': agy_accts,
         })
+        seen_providers.add('antigravity-subscription-directsdk')
 
-    # 3. Claude subscription (auto-discover isolated slots + ~/.claude)
+    # 3. Claude subscription (isolated slots + ~/.claude + credential_pool + installed plugin)
     claude_accts = discover_claude_accounts(base, default_claude_dir=default_claude_dir)
-    if claude_accts:
+    claude_pool_rows = pool_map.get('claude-subscription-directsdk-experimental')
+    claude_pool_rows = claude_pool_rows if isinstance(claude_pool_rows, list) else []
+    claude_plugin = plugin_by_name.get('claude-subscription-directsdk-experimental')
+    if claude_accts or claude_pool_rows or claude_plugin:
         claude_pin = _claude_consumer_detected()
+        merged_claude_accts = [
+            {
+                'key': a['key'],
+                'id': a['id'],
+                'label': a['label'],
+                'status': a['status'],
+                'cooldown_until': a['cooldown_until'],
+                'default': a['default'],
+            }
+            for a in claude_accts
+        ]
+        if not merged_claude_accts and claude_pool_rows:
+            for idx, row in enumerate(claude_pool_rows):
+                if not isinstance(row, dict):
+                    continue
+                rid = str(row.get('id') or f'pool-{idx}')
+                merged_claude_accts.append({
+                    'key': rid,
+                    'id': rid,
+                    'label': str(row.get('label') or f'Claude account {idx + 1}'),
+                    'status': row.get('last_status') or 'ok',
+                    'cooldown_until': _reset_iso(row.get('last_error_reset_at')),
+                    'default': idx == 0,
+                })
         providers_out.append({
             'provider': 'claude-subscription-directsdk-experimental',
-            'label': 'Claude Subscription',
-            'kind': 'claude_config_dir',
+            'label': (claude_plugin or {}).get('label') or 'Claude Subscription',
+            'kind': 'claude_config_dir' if claude_accts else 'provider_plugin',
             'mode': 'fill_first',
+            'has_usage_hook': True,
+            'uses_setup_token': _claude_pool_has_setup_token(auth),
             'capabilities': {
-                'pin': claude_pin and len(claude_accts) >= 1,
+                'pin': claude_pin and len(merged_claude_accts) >= 1,
                 'pool': False,
                 'switch': False,
             },
-            'accounts': [
-                {
-                    'key': a['key'],
-                    'id': a['id'],
-                    'label': a['label'],
-                    'status': a['status'],
-                    'cooldown_until': a['cooldown_until'],
-                    'default': a['default'],
-                }
-                for a in claude_accts
-            ],
+            'accounts': merged_claude_accts,
         })
+        seen_providers.add('claude-subscription-directsdk-experimental')
 
     # 4. Any OTHER linked providers in auth.json credential_pool (auto-detected!)
     for prov, rows in sorted(pool_map.items()):
-        if prov == 'openai-codex' or not isinstance(rows, list) or not rows:
+        if prov in seen_providers or not isinstance(rows, list) or not rows:
             continue
         accts = []
         for idx, row in enumerate(rows):
@@ -1646,11 +1721,13 @@ def discover_all_providers(
                 'disabled': bool(row.get('disabled')),
             })
         if accts:
+            pmeta = plugin_by_name.get(prov) or {}
             providers_out.append({
                 'provider': prov,
-                'label': prov,
+                'label': pmeta.get('label') or prov,
                 'kind': 'credential_pool',
                 'mode': None,
+                'has_usage_hook': bool(pmeta.get('has_usage_hook') or prov in ('anthropic', 'openrouter')),
                 'capabilities': {
                     'pin': len(accts) >= 1,
                     'pool': False,
@@ -1658,5 +1735,26 @@ def discover_all_providers(
                 },
                 'accounts': accts,
             })
+            seen_providers.add(prov)
+
+    # 5. Any OTHER user-installed Hermes provider plugins (e.g. google-ai-ultra, custom subscription plugins)
+    for pmeta in installed_plugins:
+        prov = pmeta['provider']
+        if prov in seen_providers or not pmeta.get('has_usage_hook'):
+            continue
+        providers_out.append({
+            'provider': prov,
+            'label': pmeta['label'],
+            'kind': 'provider_plugin',
+            'mode': None,
+            'has_usage_hook': True,
+            'capabilities': {
+                'pin': False,
+                'pool': False,
+                'switch': False,
+            },
+            'accounts': [],
+        })
+        seen_providers.add(prov)
 
     return providers_out

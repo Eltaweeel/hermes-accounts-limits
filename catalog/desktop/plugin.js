@@ -220,25 +220,30 @@ function LimitsTab({ ctx, scope }) {
   return jsxs('div', { children: [
     banner ? jsx('div', { className: 'alc-notice', children: banner }) : null,
     jsxs('div', { className: 'alc-card-head', children: [
-      jsx('div', { className: 'alc-faint', children: `${providers.length} linked provider${providers.length === 1 ? '' : 's'} discovered in Hermes credential pool` }),
+      jsx('div', { className: 'alc-faint', children: `${providers.length} linked provider${providers.length === 1 ? '' : 's'} & subscription plugin${providers.length === 1 ? '' : 's'} discovered in Hermes` }),
       jsx('button', { type: 'button', className: 'alc-btn', onClick: refreshUsage, children: usageQ.isFetching ? 'Refreshing…' : 'Refresh limits' }),
     ] }),
-    providers.length === 0 ? jsx('div', { className: 'alc-card alc-faint', children: 'No linked accounts found in the active profile pool yet. Add accounts with `hermes auth add` to see them here.' }) : null,
+    providers.length === 0 ? jsx('div', { className: 'alc-card alc-faint', children: 'No linked accounts or subscription plugins found in the active profile yet. Add accounts with `hermes auth add` or install a provider plugin to see them here.' }) : null,
     ...providers.map(p => {
       const u = usageByProvider[p.provider];
+      const hasPool = p.has_pool !== false && (p.account_count ?? (p.accounts?.length ?? 0)) > 0;
+      const title = p.display_name && p.display_name !== p.provider ? `${p.display_name}` : p.provider;
+      const subText = hasPool
+        ? `${p.account_count} account${p.account_count === 1 ? '' : 's'} · strategy: ${STRATEGY_LABELS[p.strategy] ?? p.strategy}`
+        : `${p.provider} · installed Hermes provider plugin`;
       return jsxs('div', { className: 'alc-card', children: [
         jsxs('div', { className: 'alc-card-head', children: [
           jsxs('div', { children: [
-            jsx('h3', { className: 'alc-card-title', children: p.provider }),
-            jsx('div', { className: 'alc-faint', children: `${p.account_count} account${p.account_count === 1 ? '' : 's'} · strategy: ${STRATEGY_LABELS[p.strategy] ?? p.strategy}` }),
+            jsx('h3', { className: 'alc-card-title', children: title }),
+            jsx('div', { className: 'alc-faint', children: subText }),
           ] }),
-          jsxs('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' }, children: strategies.map(s => jsx('button', {
+          hasPool ? jsxs('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' }, children: strategies.map(s => jsx('button', {
             type: 'button',
             disabled: stratMut.isPending,
             className: `alc-btn ${p.strategy === s ? 'alc-on' : ''}`,
             onClick: () => stratMut.mutate({ provider: p.provider, strategy: s }),
             children: STRATEGY_LABELS[s] ?? s,
-          }, s)) }),
+          }, s)) }) : jsx('span', { className: 'alc-pill ok', children: 'Plugin' }),
         ] }),
         u?.windows?.length && p.account_count > 1 ? jsx('div', { className: 'alc-faint', children: 'Provider snapshot · not per-account usage' }) : null,
         u?.windows?.length ? jsxs('div', { style: { marginBottom: 10 }, children: u.windows.map((w, idx) => {
@@ -253,7 +258,8 @@ function LimitsTab({ ctx, scope }) {
             jsx('div', { className: 'alc-bar-track', children: jsx('div', { className: barClass(used), style: { width: `${Math.max(0, Math.min(100, used))}%` } }) }),
           ] }, idx);
         }) }) : (u?.error ? jsx('div', { className: 'alc-faint', style: { marginBottom: 8 }, children: `Limits: ${u.error}` }) : null),
-        ...p.accounts.map((acc, idx) => {
+        Array.isArray(u?.details) && u.details.length ? jsx('div', { className: 'alc-faint', style: { marginBottom: 8 }, children: u.details.join(' · ') }) : null,
+        ...(p.accounts ?? []).map((acc, idx) => {
           const st = acc.last_status || 'ok';
           const cls = st === 'ok' ? 'ok' : st === 'exhausted' ? 'warn' : 'err';
           return jsxs('div', { className: 'alc-row', children: [
@@ -264,12 +270,12 @@ function LimitsTab({ ctx, scope }) {
             jsx('span', { className: `alc-pill ${cls}`, children: st }),
           ] }, acc.id || idx);
         }),
-        jsx(PoolRatioEditor, {
+        hasPool && p.pool_ratio ? jsx(PoolRatioEditor, {
           provider: p.provider,
           ratio: p.pool_ratio,
           pending: ratioMut.isPending,
           onSave: body => ratioMut.mutate(body),
-        }),
+        }) : null,
       ] }, p.provider);
     }),
   ] });
@@ -398,6 +404,7 @@ function AnalyticsTab({ ctx, scope }) {
   const [customRange, setCustomRange] = useState(() => defaultCustomRange());
   const [metric, setMetric] = useState('cost');
   const [srcFilter, setSrcFilter] = useState('');
+  const [provFilter, setProvFilter] = useState('');
   const [showSettings, setShowSettings] = useState(false);
   const tz = typeof Intl !== 'undefined' ? (Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC') : 'UTC';
   const isCustom = win === 'custom';
@@ -405,7 +412,7 @@ function AnalyticsTab({ ctx, scope }) {
   const rangeLabel = fmtWindowLabel(win, customRange.startDate, customRange.endDate);
 
   const summaryQ = useQuery({
-    queryKey: ['accounts-limits', 'analytics', scope, win, isCustom ? customRange.startDate : '', isCustom ? customRange.endDate : '', srcFilter, tz],
+    queryKey: ['accounts-limits', 'analytics', scope, win, isCustom ? customRange.startDate : '', isCustom ? customRange.endDate : '', srcFilter, provFilter, tz],
     enabled: !customInvalid,
     queryFn: () => {
       const qs = new URLSearchParams({ window: win, tz });
@@ -414,6 +421,7 @@ function AnalyticsTab({ ctx, scope }) {
         qs.set('end_date', customRange.endDate);
       }
       if (srcFilter) qs.set('source', srcFilter);
+      if (provFilter) qs.set('provider', provFilter);
       return ctx.rest.get(`${API_BASE}/analytics/summary?${qs.toString()}`);
     },
     retry: false,
@@ -442,6 +450,7 @@ function AnalyticsTab({ ctx, scope }) {
   const totals = data.totals ?? {};
   const buckets = data.buckets ?? [];
   const sources = data.by_source ?? data.sources ?? [];
+  const providers = data.by_provider ?? [];
   const models = data.by_model ?? data.models ?? [];
   const maxVal = Math.max(1e-9, ...buckets.map(b => metric === 'cost' ? Number(b.cost_usd || 0) : Number(b.total_tokens || 0)));
 
@@ -503,6 +512,21 @@ function AnalyticsTab({ ctx, scope }) {
         return jsx('div', { className: 'alc-bar-col', title: tip, children: jsx('div', { className: 'alc-bar-rect', style: { height: `${pct}%` } }) }, b.key || idx);
       }) }) : jsx('div', { className: 'alc-faint', children: 'No usage buckets recorded in this window.' }),
     ] }),
+    providers.length ? jsxs('div', { className: 'alc-card', children: [
+      jsxs('div', { className: 'alc-card-head', children: [
+        jsx('h3', { className: 'alc-card-title', children: 'Hermes Subscriptions & Provider Plugins' }),
+        provFilter ? jsx('button', { type: 'button', className: 'alc-btn', onClick: () => setProvFilter(''), children: 'Clear provider filter' }) : null,
+      ] }),
+      jsxs('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 8 }, children: providers.map(p => {
+        const pid = p.id;
+        return jsx('button', {
+          type: 'button',
+          className: `alc-btn ${provFilter === pid ? 'alc-on' : ''}`,
+          onClick: () => { setSrcFilter(''); setProvFilter(cur => cur === pid ? '' : pid); },
+          children: `${p.label || pid}: ${fmtUsd(p.cost_usd)} · ${fmtTokens(p.total_tokens)}`,
+        }, pid);
+      }) }),
+    ] }) : null,
     sources.length ? jsxs('div', { className: 'alc-card', children: [
       jsxs('div', { className: 'alc-card-head', children: [
         jsx('h3', { className: 'alc-card-title', children: 'Local Sources' }),
@@ -513,7 +537,7 @@ function AnalyticsTab({ ctx, scope }) {
         return jsx('button', {
           type: 'button',
           className: `alc-btn ${srcFilter === sid ? 'alc-on' : ''}`,
-          onClick: () => setSrcFilter(cur => cur === sid ? '' : sid),
+          onClick: () => { setProvFilter(''); setSrcFilter(cur => cur === sid ? '' : sid); },
           children: `${s.label}: ${fmtUsd(s.cost_usd)} · ${fmtTokens(s.total_tokens)}`,
         }, sid);
       }) }),

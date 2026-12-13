@@ -80,6 +80,25 @@ def _build_agy_env(home_dir: Path) -> dict[str, str]:
     return env
 
 
+class AntigravityQuotaError(ValueError):
+    """Quota failure carrying a curated, non-secret reason safe to surface in UI."""
+
+    def __init__(self, safe_reason: str):
+        super().__init__(safe_reason)
+        self.safe_reason = safe_reason
+
+
+def _classify_agy_error(returncode: int, stderr: str, stdout: str) -> str:
+    combined = f'{stderr}\n{stdout}'.lower()
+    if any(tok in combined for tok in ('eligibility check failed', 'not eligible for antigravity', 'verify your account')):
+        return 'Antigravity account requires Google eligibility/verification; verify the account in a browser and sign in again.'
+    if any(tok in combined for tok in ('not logged in', 'login required', 'unauthenticated', 'unauthorized', 'invalid_grant')):
+        return 'Antigravity login expired or missing; sign in to this slot again.'
+    if returncode == 124:
+        return 'Antigravity quota check timed out.'
+    return 'Subscription quota query failed'
+
+
 def parse_usage(text):
     found = {}
     for line in text.splitlines():
@@ -87,9 +106,15 @@ def parse_usage(text):
         if len(fields) != 4 or fields[0] not in GROUPS or fields[1] not in WINDOWS:
             continue
         group, window, value, reset = fields
-        if (group, window) in found or not re.fullmatch(r'(?:100|\d{1,2})(?:\.\d+)?%', value):
+        val_clean = value.strip()
+        # When a group's weekly limit hits 0%, agy reports the 5-hour window as
+        # 'disabled' with an empty reset timestamp. Skip optional disabled rows
+        # so the active weekly/other group quotas still display.
+        if val_clean.lower() == 'disabled' and window != REQUIRED_WINDOW:
+            continue
+        if (group, window) in found or not re.fullmatch(r'(?:100|\d{1,2})(?:\.\d+)?%', val_clean):
             raise ValueError('Invalid subscription quota')
-        remaining = float(value[:-1])
+        remaining = float(val_clean[:-1])
         if not 0 <= remaining <= 100:
             raise ValueError('Invalid subscription quota')
         stamp = datetime.fromisoformat(reset.replace('Z', '+00:00'))
@@ -117,14 +142,17 @@ def fetch_antigravity(home=None):
     timeout_bin = shutil.which('timeout')
     if timeout_bin:
         cmd = [timeout_bin, '--signal=TERM', '--kill-after=5s', '30s', *cmd]
-    result = subprocess.run(
-        cmd,
-        cwd=work_dir,
-        env=_build_agy_env(home_dir),
-        capture_output=True,
-        text=True,
-        timeout=40,
-    )
+    try:
+        result = subprocess.run(
+            cmd,
+            cwd=work_dir,
+            env=_build_agy_env(home_dir),
+            capture_output=True,
+            text=True,
+            timeout=40,
+        )
+    except subprocess.TimeoutExpired:
+        raise AntigravityQuotaError('Antigravity quota check timed out.') from None
     if result.returncode:
-        raise ValueError('Subscription quota query failed')
+        raise AntigravityQuotaError(_classify_agy_error(result.returncode, result.stderr or '', result.stdout or ''))
     return {'windows': parse_usage(result.stdout), 'fetched_at': datetime.now(timezone.utc).isoformat()}
