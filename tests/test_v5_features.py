@@ -477,6 +477,136 @@ class UsageAnalyticsTests(unittest.TestCase):
             cache_doc = json.loads(UA.usage_cache_path(root_home).read_text(encoding='utf-8'))
             self.assertEqual(list(cache_doc['files'].keys()), [f'hermes::{(root_home / "state.db").resolve()}'])
 
+    def test_ytd_and_custom_date_range_backend_api_and_cli(self):
+        import os
+        import subprocess
+        import sys
+        from unittest import mock
+        from datetime import date, datetime, timedelta, timezone
+        from fastapi.testclient import TestClient
+        from dashboard import plugin_api as PA
+        from dashboard import usage_analytics as UA
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            hermes_home = tmp / 'hermes_home'
+            hermes_home.mkdir()
+            # Seed two Codex JSONL turns: one earlier this year (or Jan 2) and one today
+            now_day = datetime.now(timezone.utc).date()
+            jan2 = date(now_day.year, 1, 2)
+            if jan2 > now_day:
+                jan2 = now_day
+            codex_sessions = tmp / 'codex' / 'sessions' / str(now_day.year)
+            codex_sessions.mkdir(parents=True)
+            log_path = codex_sessions / 'rollout-ytd.jsonl'
+            rows = [
+                {
+                    'timestamp': f'{jan2.isoformat()}T10:00:00Z',
+                    'type': 'turn_context',
+                    'payload': {'model': 'gpt-5.4'},
+                },
+                {
+                    'timestamp': f'{jan2.isoformat()}T10:00:05Z',
+                    'type': 'event_msg',
+                    'payload': {
+                        'type': 'token_count',
+                        'info': {'last_token_usage': {'input_tokens': 1000, 'cached_input_tokens': 200, 'output_tokens': 100}},
+                    },
+                },
+                {
+                    'timestamp': f'{now_day.isoformat()}T12:00:00Z',
+                    'type': 'event_msg',
+                    'payload': {
+                        'type': 'token_count',
+                        'info': {'last_token_usage': {'input_tokens': 500, 'cached_input_tokens': 0, 'output_tokens': 50}},
+                    },
+                },
+            ]
+            log_path.write_text('\n'.join(json.dumps(r) for r in rows) + '\n', encoding='utf-8')
+
+            # Set unlimited retention so Jan 2 is never pruned
+            UA.write_analytics_config(hermes_home, {'retention_days': 'unlimited'})
+
+            env_patch = {
+                'HERMES_HOME': str(hermes_home),
+                'HOME': str(tmp),
+                'CODEX_HOME': str(tmp / 'codex'),
+            }
+            with mock.patch.dict(os.environ, env_patch, clear=False):
+                # YTD via engine
+                ytd = UA.build_usage_summary(hermes_home, window='ytd', tz='UTC', refresh=True)
+                self.assertEqual(ytd['window'], 'ytd')
+                self.assertEqual(ytd['start_date'], f'{now_day.year}-01-01')
+                self.assertEqual(ytd['end_date'], now_day.isoformat())
+                self.assertEqual(ytd['days_in_range'], (now_day - date(now_day.year, 1, 1)).days + 1)
+                self.assertFalse(ytd['retention_clipped'])
+                self.assertEqual(ytd['totals']['total_tokens'], 1650)
+
+                # Custom single-day range matching today only
+                cust_today = UA.build_usage_summary(
+                    hermes_home,
+                    window='custom',
+                    start_date=now_day.isoformat(),
+                    end_date=now_day.isoformat(),
+                    tz='UTC',
+                )
+                self.assertEqual(cust_today['window'], 'custom')
+                self.assertEqual(cust_today['days_in_range'], 1)
+                self.assertEqual(cust_today['totals']['total_tokens'], 550)
+
+                # Multi-year custom range formats bucket labels with year and flags retention_clipped when finite
+                UA.write_analytics_config(hermes_home, {'retention_days': 92})
+                prev_year_start = f'{now_day.year - 1}-12-30'
+                prev_year_end = f'{now_day.year}-01-02'
+                cross_year = UA.build_usage_summary(
+                    hermes_home,
+                    window='custom',
+                    start_date=prev_year_start,
+                    end_date=prev_year_end,
+                    tz='UTC',
+                )
+                self.assertEqual(cross_year['days_in_range'], 4)
+                self.assertIn(str(now_day.year - 1), cross_year['buckets'][0]['label'])
+                self.assertIn(str(now_day.year), cross_year['buckets'][-1]['label'])
+                self.assertTrue(cross_year['retention_clipped'])
+
+                # Validation errors
+                with self.assertRaises(ValueError):
+                    UA.build_usage_summary(hermes_home, window='custom', tz='UTC')
+                with self.assertRaises(ValueError):
+                    UA.build_usage_summary(hermes_home, window='custom', start_date='2026-12-10', end_date='2026-12-01', tz='UTC')
+                with self.assertRaises(ValueError):
+                    UA.build_usage_summary(hermes_home, window='custom', start_date='2010-01-01', end_date='2026-12-01', tz='UTC')
+
+                # FastAPI endpoint check
+                from fastapi import FastAPI
+                ctrl = PA.AccountController(home=hermes_home)
+                ctrl.agy.live_home = tmp
+                app = FastAPI()
+                app.include_router(PA.create_router(ctrl))
+                client = TestClient(app)
+                r_ok = client.get(f'/analytics/summary?window=custom&start_date={now_day.isoformat()}&end_date={now_day.isoformat()}&tz=UTC')
+                self.assertEqual(r_ok.status_code, 200, r_ok.text)
+                self.assertEqual(r_ok.json()['days_in_range'], 1)
+                r_bad = client.get('/analytics/summary?window=custom&start_date=2026-12-10&end_date=2026-12-01&tz=UTC')
+                self.assertEqual(r_bad.status_code, 422)
+                r_ytd_inv = client.get('/inventory?window=ytd&tz=UTC')
+                self.assertEqual(r_ytd_inv.status_code, 200, r_ytd_inv.text)
+                self.assertEqual(r_ytd_inv.json()['analytics']['window'], 'ytd')
+
+                # CLI check
+                cli = Path(__file__).resolve().parents[1] / 'skills' / 'accounts-limits' / 'scripts' / 'accounts_usage_cli.py'
+                env_cli = dict(os.environ)
+                env_cli.update(env_patch)
+                proc = subprocess.run(
+                    [sys.executable, str(cli), '--json', 'analytics', '--window', 'custom',
+                     '--start-date', now_day.isoformat(), '--end-date', now_day.isoformat(), '--tz', 'UTC'],
+                    env=env_cli, capture_output=True, text=True, check=True,
+                )
+                cli_out = json.loads(proc.stdout)
+                self.assertEqual(cli_out['window'], 'custom')
+                self.assertEqual(cli_out['days_in_range'], 1)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -705,3 +705,59 @@ test('AnalyticsSettings include_other_profiles checkbox defaults off and posts e
   assert.equal(h.calls[0][1].method,'POST');
   assert.deepEqual({...h.calls[0][1].body},{include_other_profiles:true});
 });
+
+test('Analytics supports YTD and Custom date range picker with validation and retention notice',async()=>{
+  const h=await load();
+  assert.deepEqual([...h.api.ANALYTICS_WINDOWS],['24h','7d','30d','90d','ytd','custom']);
+  assert.equal(h.api.analyticsWindowLabel('ytd'),'YTD');
+  assert.equal(h.api.analyticsWindowLabel('custom','2026-01-01','2026-06-30'),'2026-01-01 → 2026-06-30');
+  const baseSummary={
+    window:'ytd',start_date:'2026-01-01',end_date:'2026-12-13',days_in_range:347,time_zone:'UTC',retention_days:92,retention_clipped:true,
+    totals:{cost_usd:250,total_tokens:5_000_000,input_tokens:4_000_000,cached_input_tokens:500_000,cache_creation_tokens:0,output_tokens:500_000,cache_hit_rate:11.1,turns:50,usage_status:'complete'},
+    buckets:[{key:'2026-12-13',label:'Dec 13',cost_usd:250,total_tokens:5_000_000,input_tokens:4_000_000,cached_input_tokens:500_000,turns:50}],
+    by_source:[],by_model:[],unpriced_models:[]
+  };
+  h.setAnalyticsSummary({data:baseSummary,isError:false,isLoading:false,isFetching:false});
+  const tree1=h.render('routes');
+  nodes(tree1).find(n=>n.props['data-view-tab']==='analytics').props.onClick();
+  const tree2=h.render('routes');
+  const ytdBtn=nodes(tree2).find(n=>n.props['data-analytics-window']==='ytd');
+  const customBtn=nodes(tree2).find(n=>n.props['data-analytics-window']==='custom');
+  assert.ok(ytdBtn,'renders YTD window button');
+  assert.ok(customBtn,'renders Custom window button');
+  assert.ok(nodes(tree2).find(n=>n.props['data-retention-clipped']==='true'),'renders retention clipped notice');
+
+  // Select YTD
+  ytdBtn.props.onClick();
+  h.render('routes');
+  const ytdQ=[...h.queries].reverse().find(q=>q.queryKey.includes('analytics-summary')&&q.queryKey.includes('ytd'));
+  assert.ok(ytdQ,'registers YTD query');
+  assert.equal(ytdQ.enabled,true);
+
+  // Select Custom -> renders date pickers and queries with start_date & end_date
+  customBtn.props.onClick();
+  const tree3=h.render('routes');
+  assert.ok(nodes(tree3).find(n=>n.props['data-analytics-custom-range']==='true'),'renders custom date range bar');
+  const startIn=nodes(tree3).find(n=>n.props['data-analytics-start-date']==='true');
+  const endIn=nodes(tree3).find(n=>n.props['data-analytics-end-date']==='true');
+  assert.ok(startIn&&endIn,'renders start and end date inputs');
+  startIn.props.onChange({target:{value:'2026-10-01'}});
+  endIn.props.onChange({target:{value:'2026-10-31'}});
+  h.render('routes');
+  const customQ=[...h.queries].reverse().find(q=>q.queryKey.includes('analytics-summary')&&q.queryKey.includes('custom'));
+  assert.ok(customQ&&customQ.enabled,'enables valid custom range query');
+  h.ctx.rest=async(path,opts)=>{h.calls.push([path,opts]);return baseSummary;};
+  await customQ.queryFn();
+  assert.match(h.calls.at(-1)[0],/window=custom/);
+  assert.match(h.calls.at(-1)[0],/start_date=2026-10-01/);
+  assert.match(h.calls.at(-1)[0],/end_date=2026-10-31/);
+
+  // Inverted custom dates disable query and render validation alert
+  const tree4=h.render('routes');
+  nodes(tree4).find(n=>n.props['data-analytics-start-date']==='true').props.onChange({target:{value:'2026-12-10'}});
+  nodes(tree4).find(n=>n.props['data-analytics-end-date']==='true').props.onChange({target:{value:'2026-12-01'}});
+  const tree5=h.render('routes');
+  assert.ok(nodes(tree5).find(n=>n.props['data-analytics-range-error']==='true'),'renders range validation alert');
+  const badQ=[...h.queries].reverse().find(q=>q.queryKey.includes('analytics-summary')&&q.queryKey.includes('custom'));
+  assert.equal(badQ.enabled,false,'disables query when start_date > end_date');
+});

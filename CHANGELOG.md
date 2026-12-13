@@ -2,6 +2,15 @@
 
 All notable changes to **Accounts & Limits** are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **YTD & Custom Date Range Analytics (`dashboard/usage_analytics.py`, `catalog/dashboard/usage_analytics.py`, `desktop/plugin.js`, `catalog/desktop/plugin.js`, `accounts_usage_cli.py`):** Added `ytd` (year-to-date) and `custom` (`start_date`/`end_date` `YYYY-MM-DD`) analytics windows alongside `24h`, `7d`, `30d`, and `90d`, with inline date pickers, range validation, `retention_clipped` notices, and CLI `--start-date` / `--end-date` flags.
+- **Codex Auto-Failover Supervisor Patch (`integrations/codex/`):** Updated `first-response.patch`, `README.md`, and `test_watchdog.py` so `codex-stall-supervisor.py` defaults to `--account auto` (preserving automatic `B → B → A` failover on first-response stalls while pinning the owning `accountSlot` on thread resume).
+
+### Fixed
+- **Catalog Desktop Analytics Field Alignment (`catalog/desktop/plugin.js`):** Mapped `by_source`, `by_model`, `time_zone`, and source `id` fields directly from `/analytics/summary` so Local Sources and Per-Model Breakdown render consistently in the Catalog edition.
+
 ## [5.0.0] - 2026-12-09
 
 ### Added

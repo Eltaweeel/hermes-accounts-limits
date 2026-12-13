@@ -21,7 +21,7 @@ Design goals:
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -38,7 +38,8 @@ except ImportError:
 
 ANALYTICS_CONTRACT_VERSION: int = 1
 DEFAULT_RETENTION_DAYS: int = 92
-VALID_WINDOWS: tuple[str, ...] = ('24h', '7d', '30d', '90d')
+VALID_WINDOWS: tuple[str, ...] = ('24h', '7d', '30d', '90d', 'ytd', 'custom')
+MAX_CUSTOM_RANGE_DAYS: int = 3660
 VALID_RETENTION_PRESETS: tuple[int | str, ...] = (92, 180, 365, 'unlimited')
 
 # All supported machine-local usage sources (order controls display order).
@@ -1105,17 +1106,28 @@ def refresh_and_load_cache(
 # Public query API: build_usage_summary
 # ---------------------------------------------------------------------------
 
+def _parse_iso_date(raw: str | None, field_name: str) -> date:
+    if not isinstance(raw, str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}', raw.strip()):
+        raise ValueError(f'{field_name} must be a valid YYYY-MM-DD date.')
+    try:
+        return date.fromisoformat(raw.strip())
+    except ValueError as err:
+        raise ValueError(f'Invalid {field_name} {raw!r}: {err}') from None
+
+
 def build_usage_summary(
     hermes_home: Path | str | None = None,
     *,
     user_home: Path | str | None = None,
     window: str = '30d',
+    start_date: str | None = None,
+    end_date: str | None = None,
     tz: str | None = None,
     source_filter: str | None = None,
     refresh: bool = False,
     now_ts: float | None = None,
 ) -> dict[str, Any]:
-    """Compute T3 Code-grade cost, token & cache analytics summary for 24h / 7d / 30d / 90d."""
+    """Compute T3 Code-grade cost, token & cache analytics summary for 24h / 7d / 30d / 90d / ytd / custom."""
     t0 = time.monotonic()
     win = window.strip().lower() if isinstance(window, str) else '30d'
     if win not in VALID_WINDOWS:
@@ -1123,15 +1135,6 @@ def build_usage_summary(
 
     ts = time.time() if now_ts is None else float(now_ts)
     tz_obj, tz_label = _resolve_tz(tz)
-    cfg = read_analytics_config(hermes_home)
-    cache, locations, files_scanned = refresh_and_load_cache(
-        hermes_home,
-        user_home=user_home,
-        config=cfg,
-        force_refresh=refresh,
-        now_ts=ts,
-    )
-
     now_local = datetime.fromtimestamp(ts, tz=tz_obj)
     resolution = 'hourly' if win == '24h' else 'daily'
     bucket_keys: list[str] = []
@@ -1139,6 +1142,8 @@ def build_usage_summary(
     if resolution == 'hourly':
         end_hour = now_local.replace(minute=0, second=0, microsecond=0)
         start_dt = end_hour - timedelta(hours=23)
+        start_day = start_dt.date()
+        end_day = end_hour.date()
         for i in range(24):
             dt_i = start_dt + timedelta(hours=i)
             # DST-safe UTC hour key for lookup, local label for display
@@ -1148,17 +1153,42 @@ def build_usage_summary(
         since_utc_hour = bucket_keys[0]
         until_utc_hour = bucket_keys[-1]
     else:
-        num_days = {'7d': 7, '30d': 30, '90d': 90}[win]
-        end_day = now_local.date()
-        start_day = end_day - timedelta(days=num_days - 1)
+        if win == 'custom':
+            if not start_date or not end_date:
+                raise ValueError('Custom window requires both start_date and end_date in YYYY-MM-DD format.')
+            start_day = _parse_iso_date(start_date, 'start_date')
+            end_day = _parse_iso_date(end_date, 'end_date')
+            if start_day > end_day:
+                raise ValueError('start_date must be on or before end_date.')
+            num_days = (end_day - start_day).days + 1
+            if num_days > MAX_CUSTOM_RANGE_DAYS:
+                raise ValueError(f'Custom range cannot exceed {MAX_CUSTOM_RANGE_DAYS} days.')
+        elif win == 'ytd':
+            end_day = now_local.date()
+            start_day = date(end_day.year, 1, 1)
+            num_days = (end_day - start_day).days + 1
+        else:
+            num_days = {'7d': 7, '30d': 30, '90d': 90}[win]
+            end_day = now_local.date()
+            start_day = end_day - timedelta(days=num_days - 1)
+        label_fmt = '%b %d, %Y' if start_day.year != end_day.year else '%b %d'
         for i in range(num_days):
             d_i = start_day + timedelta(days=i)
             bk = d_i.isoformat()
             bucket_keys.append(bk)
-            bucket_labels[bk] = d_i.strftime('%b %d')
+            bucket_labels[bk] = d_i.strftime(label_fmt)
         # Wide UTC bounds covering full local start_day..end_day across any timezone offset
         since_utc_hour = (datetime(start_day.year, start_day.month, start_day.day, tzinfo=timezone.utc) - timedelta(hours=14)).strftime('%Y-%m-%dT%H')
         until_utc_hour = (datetime(end_day.year, end_day.month, end_day.day, 23, tzinfo=timezone.utc) + timedelta(hours=14)).strftime('%Y-%m-%dT%H')
+
+    cfg = read_analytics_config(hermes_home)
+    cache, locations, files_scanned = refresh_and_load_cache(
+        hermes_home,
+        user_home=user_home,
+        config=cfg,
+        force_refresh=refresh,
+        now_ts=ts,
+    )
 
     bucket_set = set(bucket_keys)
     aliases = cfg['model_aliases']
@@ -1386,15 +1416,28 @@ def build_usage_summary(
             entry_out['profile_scope'] = 'all_profiles' if allow_other_profiles else 'active_profile'
         by_source_out.append(entry_out)
 
+    retention_clipped = False
+    if resolution == 'daily' and cfg['retention_days'] != 'unlimited':
+        try:
+            ret_days = int(cfg['retention_days'])
+            cutoff_day = (datetime.fromtimestamp(ts, tz=timezone.utc) - timedelta(days=ret_days)).astimezone(tz_obj).date()
+            retention_clipped = start_day < cutoff_day
+        except (TypeError, ValueError):
+            retention_clipped = False
+
     scan_ms = int((time.monotonic() - t0) * 1000)
     return {
         'contract_version': ANALYTICS_CONTRACT_VERSION,
         'window': win,
+        'start_date': start_day.isoformat(),
+        'end_date': end_day.isoformat(),
+        'days_in_range': len(bucket_keys) if resolution == 'daily' else 1,
         'resolution': resolution,
         'time_zone': tz_label,
         'read_at': _rt.now_iso(),
         'scan_duration_ms': scan_ms,
         'retention_days': cfg['retention_days'],
+        'retention_clipped': retention_clipped,
         'totals': totals_out,
         'buckets': buckets_out,
         'by_model': by_model_out,

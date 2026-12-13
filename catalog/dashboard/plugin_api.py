@@ -447,21 +447,28 @@ async def set_strategy(body: StrategyBody) -> dict[str, Any]:
 
 @router.get('/analytics/summary')
 async def get_analytics_summary(
-    window: str = Query('30d', pattern='^(24h|7d|30d|90d)$'),
+    window: str = Query('30d', pattern='^(24h|7d|30d|90d|ytd|custom)$'),
+    start_date: str | None = Query(None, pattern=r'^\d{4}-\d{2}-\d{2}$'),
+    end_date: str | None = Query(None, pattern=r'^\d{4}-\d{2}-\d{2}$'),
     tz: str = Query('UTC', max_length=64),
     source: str | None = Query(None, max_length=64),
     refresh: bool = Query(False),
 ) -> dict[str, Any]:
     home = _hermes_home()
     ua = _load_analytics()
-    return await asyncio.to_thread(
-        ua.build_usage_summary,
-        home,
-        window=window,
-        tz=tz,
-        source_filter=source or None,
-        refresh=refresh,
-    )
+    try:
+        return await asyncio.to_thread(
+            ua.build_usage_summary,
+            home,
+            window=window,
+            start_date=start_date,
+            end_date=end_date,
+            tz=tz,
+            source_filter=source or None,
+            refresh=refresh,
+        )
+    except ValueError as err:
+        raise HTTPException(status_code=422, detail=str(err)) from None
 
 
 def _build_source_metadata(ua: Any, home: Path, cfg: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -518,13 +525,25 @@ async def post_analytics_config(body: AnalyticsConfigBody) -> dict[str, Any]:
 
 @router.get('/inventory')
 async def get_inventory(
-    window: str = Query('30d', pattern='^(24h|7d|30d|90d)$'),
+    window: str = Query('30d', pattern='^(24h|7d|30d|90d|ytd|custom)$'),
+    start_date: str | None = Query(None, pattern=r'^\d{4}-\d{2}-\d{2}$'),
+    end_date: str | None = Query(None, pattern=r'^\d{4}-\d{2}-\d{2}$'),
     tz: str = Query('UTC', max_length=64),
 ) -> dict[str, Any]:
     home = _hermes_home()
     ua = _load_analytics()
     status_data = await asyncio.to_thread(_build_status, home)
-    analytics_data = await asyncio.to_thread(ua.build_usage_summary, home, window=window, tz=tz)
+    try:
+        analytics_data = await asyncio.to_thread(
+            ua.build_usage_summary,
+            home,
+            window=window,
+            start_date=start_date,
+            end_date=end_date,
+            tz=tz,
+        )
+    except ValueError as err:
+        raise HTTPException(status_code=422, detail=str(err)) from None
     return {
         'plugin_version': PLUGIN_VERSION,
         'edition': EDITION,

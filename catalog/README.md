@@ -18,7 +18,7 @@ This catalog edition (`subdir: catalog`) uses **public Hermes plugin surfaces on
   - Configure **per-provider weighted pool ratios** with one-click presets (`50/50`, `60/40`, `70/30`, `80/20`, `90/10`) or any custom `5–95%` integer primary/secondary split summing to `100`, complete with a deterministic interleaved slot schedule preview. Saved ratios are previews only; they do not enforce weighted routing in Hermes.
 - **90-Day Cost, Token & Cache Analytics (`Cost & Tokens (90d)` tab):**
   - Local read-only usage analytics across **Hermes Agent** (active profile's `state.db` by default; other profiles opt-in), **Codex CLI**, **Claude Code**, **OpenCode**, **Pi Agent**, **Grok Build**, and **Antigravity**.
-  - `24h` (hourly), `7d`, `30d`, and `90d` (daily) DST-safe IANA timezone bar charts with `Cost (USD)` and `Tokens` views.
+  - `24h` (hourly), `7d`, `30d`, `90d`, `YTD` (year-to-date), and `Custom` date range (`start_date`/`end_date`) DST-safe IANA timezone bar charts with `Cost (USD)` and `Tokens` views.
   - Prompt cache hit-rate KPIs, API-equivalent USD cost estimation, interactive source filter cards, and per-model breakdown table.
   - Built-in **Pricing & Filters** panel: configurable local retention cache (default `92 days`, up to `unlimited`), per-source toggles, custom per-model USD/1M token pricing overrides, `Map to` model alias rules, and include/exclude model filters.
 - **Native Hermes Desktop Integration:**

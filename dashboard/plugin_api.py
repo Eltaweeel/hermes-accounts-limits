@@ -1478,7 +1478,7 @@ class AccountController:
             'fetched_at': now_iso(),
         }
 
-    def analytics_summary(self, *, window='30d', tz=None, source=None, refresh=False):
+    def analytics_summary(self, *, window='30d', tz=None, source=None, refresh=False, start_date=None, end_date=None):
         self._check_scope()
         ua = _load_analytics_module()
         rt = _load_runtime_module()
@@ -1487,6 +1487,8 @@ class AccountController:
                 self.home,
                 user_home=self.agy.live_home,
                 window=window,
+                start_date=start_date,
+                end_date=end_date,
                 tz=tz,
                 source_filter=source,
                 refresh=bool(refresh),
@@ -1552,10 +1554,10 @@ class AccountController:
             'sources': self._analytics_sources_meta(ua, cfg),
         }
 
-    def machine_inventory(self, *, window='30d', tz=None, refresh=False):
+    def machine_inventory(self, *, window='30d', tz=None, refresh=False, start_date=None, end_date=None):
         self._check_scope()
         catalog = self.accounts_catalog()
-        analytics = self.analytics_summary(window=window, tz=tz, refresh=refresh)
+        analytics = self.analytics_summary(window=window, tz=tz, refresh=refresh, start_date=start_date, end_date=end_date)
         return {
             'api_version': 4,
             'plugin_version': catalog['plugin_version'],
@@ -1566,11 +1568,15 @@ class AccountController:
             'providers': catalog['providers'],
             'analytics': {
                 'window': analytics['window'],
+                'start_date': analytics.get('start_date'),
+                'end_date': analytics.get('end_date'),
+                'days_in_range': analytics.get('days_in_range'),
                 'time_zone': analytics['time_zone'],
                 'totals': analytics['totals'],
                 'by_source': analytics['by_source'],
                 'top_models': analytics['by_model'][:10],
                 'retention_days': analytics['retention_days'],
+                'retention_clipped': analytics.get('retention_clipped', False),
             },
         }
 
@@ -1785,6 +1791,8 @@ def create_router(controller):
     def analytics_summary(
         request: Request,
         window: str = '30d',
+        start_date: str | None = None,
+        end_date: str | None = None,
         tz: str | None = None,
         source: str | None = None,
         refresh: bool = False,
@@ -1793,6 +1801,8 @@ def create_router(controller):
         return invoke(
             controller.analytics_summary,
             window=window,
+            start_date=start_date,
+            end_date=end_date,
             tz=tz,
             source=source,
             refresh=refresh,
@@ -1810,9 +1820,23 @@ def create_router(controller):
         return invoke(controller.update_analytics_config, patch_doc)
 
     @routes.get('/inventory')
-    def inventory(request: Request, window: str = '30d', tz: str | None = None, refresh: bool = False):
+    def inventory(
+        request: Request,
+        window: str = '30d',
+        start_date: str | None = None,
+        end_date: str | None = None,
+        tz: str | None = None,
+        refresh: bool = False,
+    ):
         check_request(request)
-        return invoke(controller.machine_inventory, window=window, tz=tz, refresh=refresh)
+        return invoke(
+            controller.machine_inventory,
+            window=window,
+            start_date=start_date,
+            end_date=end_date,
+            tz=tz,
+            refresh=refresh,
+        )
 
     @routes.post('/recover')
     def recover(request: Request):
