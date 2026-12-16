@@ -1,4 +1,4 @@
-"""Comprehensive v5.0.0 backend tests: configurable weighted pooling, 90-day analytics & companion CLI."""
+"""Comprehensive v5.1.0 backend tests: configurable weighted pooling, 90-day analytics & companion CLI."""
 from __future__ import annotations
 
 import importlib.util
@@ -239,7 +239,7 @@ class ConfigurablePoolRatioTests(unittest.TestCase):
             self.assertEqual(body['pool_config']['ratios']['openai-codex'], [60, 40])
 
             st = client.get('/status').json()
-            self.assertEqual(st['plugin_version'], '5.0.0')
+            self.assertEqual(st['plugin_version'], '5.1.0')
             self.assertEqual(st['pool_ratio'], [60, 40])
 
             # Mode update can also supply pool_ratio
@@ -385,7 +385,7 @@ class UsageAnalyticsTests(unittest.TestCase):
                 check=True,
             )
             inv_doc = json.loads(res_inv.stdout)
-            self.assertEqual(inv_doc['plugin_version'], '5.0.0')
+            self.assertEqual(inv_doc['plugin_version'], '5.1.0')
             self.assertEqual(inv_doc['analytics']['unpriced_models'], [])
             self.assertEqual(inv_doc['pool_config']['ratios']['openai-codex'], [80, 20])
 

@@ -1,5 +1,5 @@
 name: accounts-limits
-version: 5.0.0
+version: 5.1.0
 manifest_version: 2
 description: Multi-provider account routing, configurable weighted clock-priming pools, live subscription limits, and 90-day cost & token analytics
 license: MIT

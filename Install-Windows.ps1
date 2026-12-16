@@ -1,11 +1,15 @@
 [CmdletBinding()]
 param(
-    [string]$HermesHome = $(if ($env:HERMES_HOME) { $env:HERMES_HOME } else { Join-Path $env:USERPROFILE '.hermes' }),
+    [string]$HermesHome = $(if ($env:HERMES_HOME) { $env:HERMES_HOME } elseif ($env:LOCALAPPDATA -and (Test-Path (Join-Path $env:LOCALAPPDATA 'hermes\config.yaml'))) { Join-Path $env:LOCALAPPDATA 'hermes' } else { Join-Path $env:USERPROFILE '.hermes' }),
     [switch]$DesktopOnly,
     [switch]$SkipEnable
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+if (Test-Path -LiteralPath (Join-Path $HermesHome 'plugins\accounts-limits\.hermes-catalog.json')) {
+    throw 'Accounts & Limits is managed by Hermes Market. Use hermes plugins update accounts-limits instead of overwriting it with the standalone edition.'
+}
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $DesktopDir = Join-Path $HermesHome 'desktop-plugins\accounts-limits'

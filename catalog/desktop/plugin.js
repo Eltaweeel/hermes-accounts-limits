@@ -5,7 +5,6 @@ import {
 import { useEffect, useState } from 'react';
 import { jsx, jsxs } from 'react/jsx-runtime';
 
-const API_BASE = '/api/plugins/accounts-limits';
 const STYLE_ID = 'accounts-limits-catalog-css';
 const WINDOWS = ['24h', '7d', '30d', '90d', 'ytd', 'custom'];
 const RATIO_PRESETS = [[50, 50], [60, 40], [70, 30], [80, 20], [90, 10]];
@@ -73,9 +72,27 @@ function injectCss() {
 }
 
 function useScope() {
-  const conn = useValue(host.connection);
-  const prof = useValue(host.profile);
-  return `${conn?.id ?? 'local'}::${prof ?? 'default'}`;
+  const conn = useValue(host.state.connectionId);
+  const prof = useValue(host.state.profile);
+  const owner = useValue(host.state.focusedSessionOwner ?? host.state.profile);
+  return makeScope(owner, conn, prof);
+}
+
+function makeScope(owner, conn, prof) {
+  const connection = owner?.connectionId || conn || 'current';
+  const profile = owner?.profile || prof || 'default';
+  return { key: JSON.stringify([connection, profile]), connection, profile };
+}
+
+function currentScope() {
+  return makeScope(host.state.focusedSessionOwner?.get(), host.state.connectionId.get(), host.state.profile.get()).key;
+}
+
+async function scopedRest(ctx, scope, path, options) {
+  if (scope.key !== currentScope()) throw new Error('Connection changed');
+  const result = await ctx.rest(path, options);
+  if (scope.key !== currentScope()) throw new Error('Connection changed');
+  return result;
 }
 
 function fmtUsd(v) {
@@ -96,6 +113,7 @@ function fmtTokens(v) {
 }
 
 function fmtCachePct(v) {
+  if (v == null) return '—';
   const n = Number(v);
   if (!Number.isFinite(n)) return '—';
   return `${n.toFixed(1)}%`;
@@ -172,55 +190,61 @@ function LimitsTab({ ctx, scope }) {
   const [banner, setBanner] = useState('');
 
   const statusQ = useQuery({
-    queryKey: ['accounts-limits', 'status', scope],
-    queryFn: () => ctx.rest.get(`${API_BASE}/status`),
+    queryKey: ['accounts-limits', 'status', scope.key],
+    queryFn: () => scopedRest(ctx, scope, '/status'),
     retry: false,
   });
   const usageQ = useQuery({
-    queryKey: ['accounts-limits', 'usage', scope],
-    queryFn: () => ctx.rest.get(`${API_BASE}/usage`),
+    queryKey: ['accounts-limits', 'usage', scope.key],
+    queryFn: () => scopedRest(ctx, scope, '/usage', { timeoutMs: 90000 }),
+    enabled: statusQ.data?.edition === 'catalog' && !statusQ.isError,
     retry: false,
   });
 
   const ratioMut = useMutation({
-    mutationFn: body => ctx.rest.post(`${API_BASE}/pool/ratio`, body),
+    mutationFn: body => scopedRest(ctx, scope, '/pool/ratio', { method: 'POST', body }),
     onSuccess: res => {
+      if (scope.key !== currentScope()) return;
       setBanner(`Saved ${res.provider} ratio preview: ${res.pool_ratio?.label ?? ''}`);
-      qc.invalidateQueries({ queryKey: ['accounts-limits', 'status', scope] });
+      qc.invalidateQueries({ queryKey: ['accounts-limits', 'status', scope.key] });
     },
-    onError: err => setBanner(`Failed to save ratio: ${err?.message ?? 'error'}`),
+    onError: err => { if (scope.key === currentScope()) setBanner(`Failed to save ratio: ${err?.message ?? 'error'}`); },
   });
 
   const stratMut = useMutation({
-    mutationFn: body => ctx.rest.post(`${API_BASE}/strategy`, body),
+    mutationFn: body => scopedRest(ctx, scope, '/strategy', { method: 'POST', body }),
     onSuccess: res => {
+      if (scope.key !== currentScope()) return;
       setBanner(`Updated ${res.provider} strategy to ${res.strategy}`);
-      qc.invalidateQueries({ queryKey: ['accounts-limits', 'status', scope] });
+      qc.invalidateQueries({ queryKey: ['accounts-limits', 'status', scope.key] });
     },
-    onError: err => setBanner(`Failed to update strategy: ${err?.message ?? 'error'}`),
+    onError: err => { if (scope.key === currentScope()) setBanner(`Failed to update strategy: ${err?.message ?? 'error'}`); },
   });
 
   const refreshUsage = () => {
-    ctx.rest.get(`${API_BASE}/usage?refresh=true`).then(() => {
-      qc.invalidateQueries({ queryKey: ['accounts-limits', 'usage', scope] });
-    }).catch(() => {});
+    scopedRest(ctx, scope, '/usage?refresh=true', { timeoutMs: 90000 }).then(() => {
+      if (scope.key === currentScope()) qc.invalidateQueries({ queryKey: ['accounts-limits', 'usage', scope.key] });
+    }).catch(err => { if (scope.key === currentScope()) setBanner(`Could not refresh limits: ${err?.message ?? 'error'}`); });
   };
 
   if (statusQ.isError) {
-    const status = statusQ.error?.status;
-    return jsx('div', { className: 'alc-notice', children: status === 404
-      ? 'Accounts & Limits backend API is not installed on this gateway yet. Install the plugin on the active Hermes gateway and restart it to see live accounts and limits.'
-      : `Could not load Accounts & Limits status: ${statusQ.error?.message ?? 'unknown error'}` });
+    const status = statusQ.error?.status ?? (/\b404\b/.test(statusQ.error?.message) ? 404 : null);
+    return jsxs('div', { className: 'alc-notice', children: [status === 404
+      ? 'Market API is unavailable on the connected server. Check that the plugin is installed and enabled on that server, or switch to a server with Market installed.'
+      : `Could not load Market status from the connected server: ${statusQ.error?.message ?? 'unknown error'}`,
+      jsx('button', { type: 'button', className: 'alc-btn', onClick: () => qc.invalidateQueries({ queryKey: ['accounts-limits', 'status', scope.key] }), children: 'Retry' })] });
   }
 
-  const providers = statusQ.data?.providers ?? [];
+  if (!statusQ.data) return jsx('div', { className:'alc-notice', children:'Loading account inventory…' });
+  if (!Array.isArray(statusQ.data.providers)) return jsx('div', { className:'alc-notice', children:'Standalone backend detected. Open Cost & Tokens for analytics. To manage accounts here, use the same edition on both ends.' });
+  const providers = statusQ.data.providers;
   const usageByProvider = Object.fromEntries((usageQ.data?.providers ?? []).map(u => [u.provider, u]));
   const strategies = statusQ.data?.supported_strategies ?? ['fill_first', 'round_robin', 'least_used', 'random'];
 
   return jsxs('div', { children: [
     banner ? jsx('div', { className: 'alc-notice', children: banner }) : null,
     jsxs('div', { className: 'alc-card-head', children: [
-      jsx('div', { className: 'alc-faint', children: `${providers.length} linked provider${providers.length === 1 ? '' : 's'} & subscription plugin${providers.length === 1 ? '' : 's'} discovered in Hermes` }),
+      jsx('div', { className: 'alc-faint', children: `${providers.length} linked provider${providers.length === 1 ? '' : 's'} & subscription plugin${providers.length === 1 ? '' : 's'} discovered on connected server · Market ${statusQ.data?.plugin_version ?? 'version unavailable'} · provider-wide limits (not per-account)` }),
       jsx('button', { type: 'button', className: 'alc-btn', onClick: refreshUsage, children: usageQ.isFetching ? 'Refreshing…' : 'Refresh limits' }),
     ] }),
     providers.length === 0 ? jsx('div', { className: 'alc-card alc-faint', children: 'No linked accounts or subscription plugins found in the active profile yet. Add accounts with `hermes auth add` or install a provider plugin to see them here.' }) : null,
@@ -281,7 +305,7 @@ function LimitsTab({ ctx, scope }) {
   ] });
 }
 
-function AnalyticsSettings({ configData, onSave, pending }) {
+function AnalyticsSettings({ ctx, scope, configData, onSave, pending }) {
   const cfg = configData?.config ?? {};
   const allSources = configData?.all_sources ?? [];
   const [retention, setRetention] = useState(cfg.retention_days === 'unlimited' ? '0' : String(cfg.retention_days ?? 92));
@@ -297,6 +321,22 @@ function AnalyticsSettings({ configData, onSave, pending }) {
 
   const enabled = cfg.enabled_sources ?? {};
   const includeOtherProfiles = cfg.include_other_profiles === true;
+  const canSelect = configData?.capabilities?.profile_selection === true;
+  const [picker, setPicker] = useState(false);
+  const [profileList, setProfileList] = useState(null);
+  const [selected, setSelected] = useState([]);
+  const [profileError, setProfileError] = useState('');
+  const openPicker = () => {
+    setPicker(true); setProfileError(''); setProfileList(null);
+    setSelected(includeOtherProfiles ? (cfg.selected_profiles ?? []) : []);
+    scopedRest(ctx, scope, '/analytics/profiles').then(data => {
+      if (scope.key !== currentScope()) return;
+      if (!Array.isArray(data?.profiles) || data.active_profile !== configData.active_profile || !data.profiles.includes(data.active_profile)) {
+        setProfileError('Invalid profile list from the connected server.'); return;
+      }
+      setProfileList(data);
+    }).catch(err => { if (scope.key === currentScope()) setProfileError(`Could not list profiles: ${err?.message ?? 'error'}`); });
+  };
   const aliases = cfg.model_aliases ?? {};
   const pricing = cfg.custom_pricing ?? {};
 
@@ -304,14 +344,30 @@ function AnalyticsSettings({ configData, onSave, pending }) {
     jsx('h3', { className: 'alc-card-title', style: { marginBottom: 10 }, children: 'Analytics Settings' }),
     jsxs('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center', marginBottom: 12 }, children: [
       jsx('span', { children: 'Hermes profile scope:' }),
-      jsx('button', {
-        type: 'button',
-        disabled: pending,
-        className: `alc-btn ${includeOtherProfiles ? 'alc-on' : ''}`,
+      !canSelect ? jsx('button', { type: 'button', disabled: pending, className: `alc-btn ${includeOtherProfiles ? 'alc-on' : ''}`,
         onClick: () => onSave({ include_other_profiles: !includeOtherProfiles }),
-        children: includeOtherProfiles ? 'Include other profiles (on)' : 'Active profile only (default)',
-      }),
+        children: includeOtherProfiles ? 'All eligible profiles (on)' : 'Active profile only (default)',
+      }) : jsxs('div', { children: [
+        jsx('span', { children: cfg.selection_unavailable ? 'Selection unavailable — choose again' : includeOtherProfiles ? (cfg.selected_profiles?.length ? `Selected: ${cfg.selected_profiles.join(', ')}` : 'All eligible profiles') : 'Active profile only' }),
+        jsx('button', { type: 'button', className: 'alc-btn', disabled: pending, onClick: openPicker, children: 'Choose profiles' }),
+        includeOtherProfiles || cfg.selection_unavailable ? jsx('button', { type: 'button', className: 'alc-btn', disabled: pending, onClick: () => onSave({ include_other_profiles: false, selected_profiles: [] }), children: 'Reset to active profile' }) : null,
+      ] }),
     ] }),
+    canSelect ? jsxs('div', { className: 'alc-notice', children: [
+      jsx('span', { children: 'Share this profile’s usage with other eligible profiles:' }),
+      jsx('button', { type: 'button', className: 'alc-btn', disabled: pending, onClick: () => onSave({ share_usage: cfg.share_usage === false }), children: cfg.share_usage === false ? 'Private (off)' : 'Shared (on)' }),
+      jsx('div', { className: 'alc-faint', children: 'Consumption analytics on the connected server only. CLI usage logs may still be machine-wide; this does not change their collection or access.' }),
+    ] }) : null,
+    canSelect && picker ? jsxs('div', { className: 'alc-card', children: [
+      jsx('strong', { children: 'Select profiles on this connected server' }),
+      profileError ? jsx('div', { className: 'alc-notice', children: profileError }) : null,
+      !profileList && !profileError ? jsx('div', { children: 'Loading eligible profiles…' }) : null,
+      ...(profileList?.profiles ?? []).map(name => jsx('button', { type: 'button', className: `alc-btn ${selected.includes(name) ? 'alc-on' : ''}`,
+        onClick: () => setSelected(cur => cur.includes(name) ? cur.filter(p => p !== name) : [...cur, name]), children: name }, name)),
+      profileList ? jsx('button', { type: 'button', className: 'alc-btn', disabled: pending || !selected.length || selected.some(p => !profileList.profiles.includes(p)), onClick: () => { onSave({ include_other_profiles: true, selected_profiles: selected }); setPicker(false); }, children: 'Save profile scope' }) : null,
+      profileList ? jsx('button', { type: 'button', className: 'alc-btn', disabled: pending, onClick: () => { onSave({ include_other_profiles: true, selected_profiles: [] }); setPicker(false); }, children: 'All eligible profiles' }) : null,
+      jsx('button', { type: 'button', className: 'alc-btn', onClick: () => setPicker(false), children: 'Cancel' }),
+    ] }) : null,
     jsxs('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center', marginBottom: 12 }, children: [
       jsx('span', { children: 'Retention (days, 0 = unlimited):' }),
       jsx('input', { type: 'number', min: 0, max: 3650, className: 'alc-input', style: { width: 84 }, value: retention, onChange: e => setRetention(e.target.value) }),
@@ -398,6 +454,12 @@ function fmtWindowLabel(w, startDate, endDate) {
   return w;
 }
 
+function validDate(value) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value || '')) return false;
+  const date = new Date(`${value}T00:00:00Z`);
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
+
 function AnalyticsTab({ ctx, scope }) {
   const qc = useQueryClient();
   const [win, setWin] = useState('30d');
@@ -406,14 +468,18 @@ function AnalyticsTab({ ctx, scope }) {
   const [srcFilter, setSrcFilter] = useState('');
   const [provFilter, setProvFilter] = useState('');
   const [showSettings, setShowSettings] = useState(false);
+  const [scopeBlocked, setScopeBlocked] = useState(false);
+  const [summaryRevision, setSummaryRevision] = useState(0);
+  const [configError, setConfigError] = useState('');
   const tz = typeof Intl !== 'undefined' ? (Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC') : 'UTC';
   const isCustom = win === 'custom';
-  const customInvalid = isCustom && (!customRange.startDate || !customRange.endDate || customRange.startDate > customRange.endDate);
+  const customInvalid = isCustom && (!validDate(customRange.startDate) || !validDate(customRange.endDate) || customRange.startDate > customRange.endDate);
   const rangeLabel = fmtWindowLabel(win, customRange.startDate, customRange.endDate);
 
   const summaryQ = useQuery({
-    queryKey: ['accounts-limits', 'analytics', scope, win, isCustom ? customRange.startDate : '', isCustom ? customRange.endDate : '', srcFilter, provFilter, tz],
-    enabled: !customInvalid,
+    queryKey: ['accounts-limits', 'analytics', scope.key, summaryRevision, win, isCustom ? customRange.startDate : '', isCustom ? customRange.endDate : '', srcFilter, provFilter, tz],
+    enabled: !customInvalid && !scopeBlocked,
+    gcTime: 0, staleTime: 0, refetchOnMount: 'always',
     queryFn: () => {
       const qs = new URLSearchParams({ window: win, tz });
       if (isCustom && customRange.startDate && customRange.endDate) {
@@ -422,31 +488,47 @@ function AnalyticsTab({ ctx, scope }) {
       }
       if (srcFilter) qs.set('source', srcFilter);
       if (provFilter) qs.set('provider', provFilter);
-      return ctx.rest.get(`${API_BASE}/analytics/summary?${qs.toString()}`);
+      return scopedRest(ctx, scope, `/analytics/summary?${qs.toString()}`, { timeoutMs: 90000 });
     },
     retry: false,
   });
 
   const configQ = useQuery({
-    queryKey: ['accounts-limits', 'analytics-config', scope],
-    queryFn: () => ctx.rest.get(`${API_BASE}/analytics/config`),
+    queryKey: ['accounts-limits', 'analytics-config', scope.key],
+    queryFn: () => scopedRest(ctx, scope, '/analytics/config'),
+    gcTime: 0, staleTime: 0, refetchOnMount: 'always',
     enabled: showSettings,
     retry: false,
   });
 
   const saveCfg = useMutation({
-    mutationFn: body => ctx.rest.post(`${API_BASE}/analytics/config`, body),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['accounts-limits', 'analytics-config', scope] });
-      qc.invalidateQueries({ queryKey: ['accounts-limits', 'analytics', scope] });
+    mutationFn: body => {
+      setScopeBlocked(true);
+      setConfigError('');
+      qc.removeQueries({ queryKey: ['accounts-limits', 'analytics', scope.key] });
+      return scopedRest(ctx, scope, '/analytics/config', { method: 'POST', body });
     },
+    onSuccess: () => {
+      if (scope.key !== currentScope()) return;
+      setSummaryRevision(n => n + 1);
+      setScopeBlocked(false);
+      qc.removeQueries({ queryKey: ['accounts-limits', 'analytics', scope.key] });
+      qc.invalidateQueries({ queryKey: ['accounts-limits', 'analytics-config', scope.key] });
+      qc.invalidateQueries({ queryKey: ['accounts-limits', 'analytics', scope.key] });
+    },
+    onError: err => { if (scope.key === currentScope()) setConfigError(`Settings were not saved: ${err?.message ?? 'error'}. Retry or reload; old totals are hidden.`); },
   });
 
-  if (summaryQ.isError) {
-    return jsx('div', { className: 'alc-notice', children: `Analytics unavailable: ${summaryQ.error?.message ?? 'error'}` });
-  }
 
-  const data = summaryQ.data ?? {};
+  if (scopeBlocked) return jsxs('div', { children: [
+    jsx('div', { className: 'alc-notice', children: configError || 'Updating analytics scope on the connected server; previous totals are hidden.' }),
+    configError ? jsx('button', { type: 'button', className: 'alc-btn', onClick: () => { setSummaryRevision(n => n + 1); setScopeBlocked(false); qc.invalidateQueries({ queryKey: ['accounts-limits', 'analytics-config', scope.key] }); }, children: 'Reload analytics' }) : null,
+    showSettings ? jsx(AnalyticsSettings, { ctx, scope, configData: configQ.data, onSave: b => saveCfg.mutate(b), pending: saveCfg.isPending }) : null,
+  ] });
+
+  const data = customInvalid || summaryQ.isError || summaryQ.isFetching ? {} : (summaryQ.data ?? {});
+  const profileLabel = data.config?.include_other_profiles === true
+    ? data.config.selected_profiles?.join(', ') || 'All sharing profiles' : scope.profile;
   const totals = data.totals ?? {};
   const buckets = data.buckets ?? [];
   const sources = data.by_source ?? data.sources ?? [];
@@ -467,7 +549,7 @@ function AnalyticsTab({ ctx, scope }) {
           jsx('button', { type: 'button', className: `alc-tab ${metric === 'cost' ? 'alc-on' : ''}`, onClick: () => setMetric('cost'), children: 'Cost (USD)' }),
           jsx('button', { type: 'button', className: `alc-tab ${metric === 'tokens' ? 'alc-on' : ''}`, onClick: () => setMetric('tokens'), children: 'Tokens' }),
         ] }),
-        jsx('button', { type: 'button', className: 'alc-btn', onClick: () => setShowSettings(s => !s), children: showSettings ? 'Hide settings' : 'Pricing & filters' }),
+        jsx('button', { type: 'button', className: 'alc-btn', onClick: () => setShowSettings(s => !s), children: showSettings ? 'Hide settings' : 'Profiles · Pricing & filters' }),
       ] }),
     ] }),
     isCustom ? jsxs('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', marginBottom: 12 }, children: [
@@ -477,11 +559,21 @@ function AnalyticsTab({ ctx, scope }) {
       jsx('span', { className: 'alc-faint', children: 'To:' }),
       jsx('input', { type: 'date', className: 'alc-input', value: customRange.endDate, min: customRange.startDate || undefined,
         onChange: e => setCustomRange(prev => ({ ...prev, endDate: e?.target?.value ?? '' })) }),
-      customInvalid ? jsx('span', { className: 'alc-faint', style: { color: '#dc2626' }, children: 'Start date must be on or before end date.' }) : null,
+      customInvalid ? jsx('span', { className: 'alc-faint', style: { color: '#dc2626' }, children: 'Enter valid dates with start on or before end.' }) : null,
     ] }) : null,
-    data.retention_clipped ? jsx('div', { className: 'alc-notice', children: `Local retention cache is set to ${data.retention_days}d. Raise retention to 365 days or Unlimited under "Pricing & filters" to keep full history for ${rangeLabel}.` }) : null,
-    showSettings ? jsx(AnalyticsSettings, { configData: configQ.data, onSave: b => saveCfg.mutate(b), pending: saveCfg.isPending }) : null,
-    jsxs('div', { className: 'alc-grid', children: [
+    jsxs('div', { className: 'alc-card-head', children: [
+      data.config && !data.config.selection_unavailable ? jsx('span', { children: `Hermes: ${profileLabel} · ${srcFilter || 'All enabled sources'} · ${tz}` }) : null,
+      jsx('button', { type: 'button', className: 'alc-btn', onClick: () => { setSrcFilter('hermes'); setProvFilter(''); }, children: 'Hermes only' }),
+      srcFilter || provFilter ? jsx('button', { type: 'button', className: 'alc-btn', onClick: () => { setSrcFilter(''); setProvFilter(''); }, children: 'All enabled sources' }) : null,
+    ] }),
+    data.config?.selection_unavailable ? jsx('div', { className: 'alc-notice', children: 'A selected profile is unavailable. Choose a new scope in Profiles. No Hermes profile data is included.' }) : null,
+    data.retention_clipped ? jsx('div', { className: 'alc-notice', children: `History may be incomplete: ${data.retention_days} days retained. Adjust retention under Pricing & filters.` }) : null,
+    showSettings && configQ.isError ? jsx('div', { className:'alc-notice', children:'Settings unavailable. Close settings and retry.' }) : null,
+    showSettings && configQ.data && !configQ.isError && !configQ.isFetching ? jsx(AnalyticsSettings, { ctx, scope, configData: configQ.data, onSave: b => saveCfg.mutate(b), pending: saveCfg.isPending }) : null,
+    summaryQ.isError ? jsxs('div', { className: 'alc-notice', children: [
+      summaryQ.error?.status === 404 ? 'Analytics API unavailable on the connected server. Check the Market installation there.' : `Could not load this range: ${summaryQ.error?.message ?? 'error'}`,
+      jsx('button', { type: 'button', className: 'alc-btn', onClick: () => qc.invalidateQueries({ queryKey: ['accounts-limits', 'analytics', scope.key] }), children: 'Retry' })
+    ] }) : !data.totals ? jsx('div', { className:'alc-faint', children:customInvalid ? 'Choose a valid date range.' : 'Loading usage…' }) : jsxs('div', { className: 'alc-grid', children: [
       jsxs('div', { className: 'alc-card', style: { marginBottom: 0 }, children: [
         jsx('div', { className: 'alc-kpi-label', children: `API-Equivalent Spend (${rangeLabel})` }),
         jsx('div', { className: 'alc-kpi-val', children: fmtUsd(totals.cost_usd) }),
@@ -489,7 +581,7 @@ function AnalyticsTab({ ctx, scope }) {
       ] }),
       jsxs('div', { className: 'alc-card', style: { marginBottom: 0 }, children: [
         jsx('div', { className: 'alc-kpi-label', children: 'Total Tokens' }),
-        jsx('div', { className: 'alc-kpi-val', children: fmtTokens(totals.total_tokens) }),
+        jsx('div', { className: 'alc-kpi-val', title: totals.total_tokens?.toLocaleString(), children: fmtTokens(totals.total_tokens) }),
         jsx('div', { className: 'alc-kpi-sub', children: `In ${fmtTokens(totals.input_tokens)} · Out ${fmtTokens(totals.output_tokens)}` }),
       ] }),
       jsxs('div', { className: 'alc-card', style: { marginBottom: 0 }, children: [
@@ -529,7 +621,7 @@ function AnalyticsTab({ ctx, scope }) {
     ] }) : null,
     sources.length ? jsxs('div', { className: 'alc-card', children: [
       jsxs('div', { className: 'alc-card-head', children: [
-        jsx('h3', { className: 'alc-card-title', children: 'Local Sources' }),
+        jsx('h3', { className: 'alc-card-title', children: 'Sources on connected server' }),
         srcFilter ? jsx('button', { type: 'button', className: 'alc-btn', onClick: () => setSrcFilter(''), children: 'Clear filter' }) : null,
       ] }),
       jsxs('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 8 }, children: sources.map(s => {
@@ -573,14 +665,14 @@ function AccountsLimitsPage({ ctx }) {
     jsxs('div', { className: 'alc-header', children: [
       jsxs('div', { children: [
         jsx('h1', { className: 'alc-title', children: 'Accounts & Limits' }),
-        jsx('p', { className: 'alc-sub', children: 'Live subscription limits, weighted ratio previews, and 90-day cost & token analytics.' }),
+        jsx('p', { className: 'alc-sub', children: `Connected server: ${scope.connection} · Active profile: ${scope.profile}. Limits are provider-wide; consumption analytics are scoped to this server.` }),
       ] }),
       jsxs('div', { className: 'alc-tabs', children: [
         jsx('button', { type: 'button', className: `alc-tab ${tab === 'limits' ? 'alc-on' : ''}`, onClick: () => setTab('limits'), children: 'Limits & Routing' }),
-        jsx('button', { type: 'button', className: `alc-tab ${tab === 'analytics' ? 'alc-on' : ''}`, onClick: () => setTab('analytics'), children: 'Cost & Tokens (90d)' }),
+        jsx('button', { type: 'button', className: `alc-tab ${tab === 'analytics' ? 'alc-on' : ''}`, onClick: () => setTab('analytics'), children: 'Cost & Tokens' }),
       ] }),
     ] }),
-    tab === 'limits' ? jsx(LimitsTab, { ctx, scope }) : jsx(AnalyticsTab, { ctx, scope }),
+    tab === 'limits' ? jsx(LimitsTab, { ctx, scope }, scope.key) : jsx(AnalyticsTab, { ctx, scope }, scope.key),
   ] });
 }
 
@@ -590,7 +682,7 @@ function StatusChip({ ctx }) {
     type: 'button',
     className: 'alc-chip',
     title: 'Open Accounts & Limits',
-    onClick: () => ctx.navigate('/accounts-limits'),
+    onClick: () => host.navigate('/accounts-limits'),
     children: 'Accounts & Limits',
   });
 }
@@ -598,7 +690,7 @@ function StatusChip({ ctx }) {
 export default {
   id: 'accounts-limits',
   name: 'Accounts & Limits',
-  version: '5.0.0',
+  version: '5.1.0',
   defaultEnabled: false,
   register(ctx) {
     ctx.registerMany([
@@ -617,9 +709,10 @@ export default {
         area: PALETTE_AREA,
         id: 'accounts-limits:open',
         data: {
+          id: 'accounts-limits.open',
           label: 'Open Accounts & Limits',
           keywords: ['accounts', 'limits', 'usage', 'analytics', 'cost', 'tokens', 'pool', 'ratio'],
-          run: () => ctx.navigate('/accounts-limits'),
+          run: () => host.navigate('/accounts-limits'),
         },
       },
       {

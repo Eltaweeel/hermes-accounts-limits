@@ -37,7 +37,7 @@ try:
 except ImportError:  # POSIX
     msvcrt = None  # type: ignore[assignment]
 
-PLUGIN_VERSION: str = '5.0.0'
+PLUGIN_VERSION: str = '5.1.0'
 _LOCAL_LOCKS_GUARD = threading.Lock()
 _LOCAL_LOCKS: dict[str, threading.RLock] = {}
 _RUNTIME_HOOKS_TOUCH_AT: float = 0.0

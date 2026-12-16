@@ -48,7 +48,7 @@ async function load({routes, routePromise, waitRoutes=true} = {}) {
   const DropdownMenuSeparator = props => ({ type: 'hr', props: { role: 'separator', ...props } });
   const sdk = {host, atom, useValue: x => x.get(), useQueryClient: () => client,
     DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator,
-    useQuery: options => {queries.push(options); const key=options.queryKey; if (key.includes('analytics-summary')) return analyticsSummaryResult; if (key.includes('analytics-config')) return analyticsConfigResult; const kind=key.at(-1); return kind === 'usage'
+    useQuery: options => {queries.push(options); const key=options.queryKey; if (key.includes('analytics-summary')) return analyticsSummaryResult; if (key.includes('analytics-config')) return analyticsConfigResult; if(key.includes('analytics-profiles')) return options.enabled ? {data:{active_profile:'default',profiles:['default','work','dev']}} : {}; const kind=key.at(-1); return kind === 'usage'
       ? usageResult : kind === 'agy' ? agyResult : kind === 'accounts' ? accountsResult : queryResult;},
     useMutation: options => {mutations.push(options); return {isPending:false,mutate: async variables => {
       try {const result = await options.mutationFn(variables); await options.onSuccess?.(result,variables);}
@@ -789,4 +789,22 @@ test('Analytics renders Hermes Subscriptions & Provider Plugins cards and filter
   h.ctx.rest=async(path,opts)=>{h.calls.push([path,opts]);return baseSummary;};
   await provQ.queryFn();
   assert.match(h.calls.at(-1)[0],/provider=claude-subscription-directsdk-experimental/);
+});
+
+test('Full: pick an exact profile without first enabling all; revoke sharing independently', async () => {
+  const h=await load();
+  h.setAnalyticsConfig({data:{active_profile:'default',capabilities:{profile_selection:true},
+    config:{include_other_profiles:false,selected_profiles:[],share_usage:true}}});
+  h.ctx.rest=async(path,opts)=>{h.calls.push([path,opts]);return {};};
+  const el=k=>nodes(h.render('routes')).find(n=>n.props[k]);
+  nodes(h.render('routes')).find(n=>n.props['data-view-tab']==='analytics').props.onClick();
+  assert.ok(el('data-profile-picker'));
+  el('data-profile-picker').props.onClick();
+  const item=nodes(h.render('routes')).find(n=>n.props['data-choose-profile']==='work');
+  item.props.onChange();
+  assert.equal(h.calls.length,0);
+  el('data-apply-profiles').props.onClick(); await flush();
+  assert.deepEqual(JSON.parse(JSON.stringify(h.calls[0][1].body)),{include_other_profiles:true,selected_profiles:['work']});
+  el('data-share-usage').props.onChange(); await flush();
+  assert.deepEqual({...h.calls[1][1].body},{share_usage:false});
 });

@@ -1557,6 +1557,7 @@ class AccountController:
             self.home,
             user_home=self.agy.live_home,
             include_other_profiles=allow_other,
+            selected_profiles=cfg.get('selected_profiles'),
         )
         out: dict[str, dict[str, Any]] = {}
         for sid, meta in ua.SOURCE_META.items():
@@ -1570,7 +1571,7 @@ class AccountController:
                 'paths_count': len(loc['paths']),
             }
             if sid == 'hermes':
-                entry['profile_scope'] = 'all_profiles' if allow_other else 'active_profile'
+                entry['profile_scope'] = ua.profile_scope(cfg)
             out[sid] = entry
         return out
 
@@ -1584,7 +1585,9 @@ class AccountController:
             'plugin_version': rt.PLUGIN_VERSION,
             'profile': self._profile_name(),
             'fetched_at': now_iso(),
-            'config': cfg,
+            'config': ua.public_analytics_config(self.home, cfg),
+            'active_profile': ua.active_profile_name(self.home),
+            'capabilities': {'profile_selection': True},
             'sources': self._analytics_sources_meta(ua, cfg),
             'retention_presets': list(ua.VALID_RETENTION_PRESETS),
         }
@@ -1593,15 +1596,24 @@ class AccountController:
         self._check_scope()
         ua = _load_analytics_module()
         rt = _load_runtime_module()
-        cfg = ua.write_analytics_config(self.home, patch_doc)
+        try:
+            cfg = ua.write_analytics_config(self.home, patch_doc)
+        except ValueError as err:
+            raise ControlError(422, str(err)) from None
         return {
             'api_version': 4,
             'plugin_version': rt.PLUGIN_VERSION,
             'profile': self._profile_name(),
             'fetched_at': now_iso(),
-            'config': cfg,
+            'config': ua.public_analytics_config(self.home, cfg),
+            'active_profile': ua.active_profile_name(self.home),
+            'capabilities': {'profile_selection': True},
             'sources': self._analytics_sources_meta(ua, cfg),
         }
+
+    def analytics_profiles(self):
+        self._check_scope()
+        return _load_analytics_module().list_eligible_profiles(self.home)
 
     def machine_inventory(self, *, window='30d', tz=None, refresh=False, start_date=None, end_date=None):
         self._check_scope()
@@ -1676,6 +1688,8 @@ class AnalyticsConfigRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
     enabled_sources: dict[str, bool] | None = None
     include_other_profiles: StrictBool | None = None
+    selected_profiles: list[str] | None = None
+    share_usage: StrictBool | None = None
     retention_days: int | str | None = None
     custom_pricing: dict[str, dict[str, float]] | None = None
     model_aliases: dict[str, str] | None = None
@@ -1685,6 +1699,10 @@ class AnalyticsConfigRequest(BaseModel):
     def _reject_null_include_other_profiles(self):
         if 'include_other_profiles' in self.model_fields_set and self.include_other_profiles is None:
             raise ValueError('include_other_profiles must be a boolean')
+        if 'share_usage' in self.model_fields_set and self.share_usage is None:
+            raise ValueError('share_usage must be a boolean')
+        if 'selected_profiles' in self.model_fields_set and self.selected_profiles is None:
+            raise ValueError('selected_profiles must be a list')
         return self
 
 
@@ -1863,6 +1881,11 @@ def create_router(controller):
     def get_analytics_config(request: Request):
         check_request(request)
         return invoke(controller.analytics_config)
+
+    @routes.get('/analytics/profiles')
+    def get_analytics_profiles(request: Request):
+        check_request(request)
+        return invoke(controller.analytics_profiles)
 
     @routes.post('/analytics/config')
     def post_analytics_config(request: Request, body: AnalyticsConfigRequest):

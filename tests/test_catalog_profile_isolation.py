@@ -125,6 +125,23 @@ class CatalogProfileIsolationTests(unittest.TestCase):
         self.assertNotEqual(first['label'], other['label'])
         self.assertEqual(self.api._sanitize_row({'label': 'Work', 'id': 'row-2'}, 1)['label'], 'Work')
 
+    def test_pool_order_preserves_zero_priority_and_rejects_non_display_fields(self):
+        from types import ModuleType
+        from unittest.mock import patch
+        public = ModuleType('agent.credential_pool')
+        entries = [
+            {'id': 'second', 'priority': 1, 'source': 'not-for-display'},
+            {'id': 'first', 'priority': 0, 'last_error_reason': 'not-for-display',
+             'base_url': 'https://example.invalid/?extra=not-for-display',
+             'access_token': 'not-for-display', 'label': {'nested': 'not-for-display'}},
+            {'id': 'broken', 'priority': 'not-numeric'},
+        ]
+        setattr(public, 'read_credential_pool', lambda: {'fixture': entries})
+        with patch.dict(sys.modules, {'agent.credential_pool': public}):
+            rows = self.api._read_public_pools()['fixture']
+        self.assertEqual([row['id'] for row in rows], ['first', 'second', 'broken'])
+        self.assertNotIn('not-for-display', str(rows))
+
     def test_explicit_boolean_true_only(self) -> None:
         self.assertIs(self.ua.default_analytics_config()['include_other_profiles'], False)
 

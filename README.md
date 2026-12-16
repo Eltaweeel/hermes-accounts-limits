@@ -1,8 +1,20 @@
-# Accounts & Limits for Hermes (`v5.0.0`)
+# Accounts & Limits for Hermes (`v5.1.0`)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 Unified multi-account visibility, **user-configurable weighted pooling** with 5-hour clock priming, per-chat account pinning with automatic failover, **90-day cost & token analytics**, live subscription usage limits, and a **companion shareable Hermes skill** for **Hermes Agent** and **Hermes Desktop**.
+
+## Choose the right host and scope
+
+- **Market:** use `catalog/` for both the Desktop UI and the connected host's backend. Install from Hermes Market and enable on the serving profile. For remote use, the laptop displays the connected server's usage; nothing merges the laptop and server databases. Switch the Desktop connection to change machines. Do not mix the standalone UI and the Market backend: `/accounts` is a standalone route. If the page shows 404, verify the connection, profile and both editions, then reload Desktop plugins and retry.
+- **Standalone:** use the repository root on both sides only if you need additional account routing controls. The installers at the repository root install the standalone edition, not the Market edition.
+- **Analytics → Hermes profiles:** active only by default. Choose one profile, a set (exactly those checked), or all sharing profiles on this installation, including future eligible profiles. Explicitly opening the picker lists eligible names. Existing all-profile opt-ins are retained. The selection persists for this viewing profile; it does not switch your account or conversation. For only those profiles' totals, also filter the source to **Hermes**. CLI logs belong to the host user, not a Hermes profile.
+- To opt out of discovery and aggregation by other updated profiles, turn off sharing **in the profile you want to hide**. The setting is local to the plugin, not an OS permission. It does not erase original records, previously exported data, or caches held by offline or older readers. Other updated readers re-evaluate it when they next refresh. Upgrade all readers before relying on it.
+- **YTD** starts January 1 in the selected timezone. **Custom** uses inclusive calendar dates. Check retention before interpreting a long range (92 days by default). Increasing retention cannot restore deleted logs. Cost is an API-equivalent estimate, not an invoice; account rows are not necessarily unique subscriptions. Provider-level windows cannot be attributed to individual pool rows unless Hermes supplies that information.
+
+## Maintaining one release
+
+Edit the shared analytics implementation in `dashboard/usage_analytics.py` and run `python tools/sync_analytics.py`. CI checks the shared body and both package versions. The Market adapter stays self-contained and uses only public Hermes interfaces. Release the committed `catalog/` directory at one immutable Git SHA on every host; updating the official Market pin requires a separate catalog review.
 
 ## Codex account identity and stalled delegations
 

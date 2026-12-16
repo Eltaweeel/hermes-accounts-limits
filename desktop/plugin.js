@@ -488,8 +488,8 @@ function useAnalyticsSummaryQuery(ctx, runtime, scope, { window = '30d', startDa
   return useQuery({
     queryKey: ['accounts-limits', scope.connectionId, scope.profile, scope.epoch, 'analytics-summary', window, isCustom ? startDate : '', isCustom ? endDate : '', source || 'all', provider || 'all', tz],
     enabled: queryEnabled,
-    staleTime: 60000,
-    refetchOnWindowFocus: false,
+    staleTime: 0, gcTime: 0, refetchOnMount: 'always',
+    refetchOnWindowFocus: true,
     retry: false,
     queryFn: async () => {
       await verifyCurrent(runtime, scope);
@@ -514,8 +514,8 @@ function useAnalyticsConfigQuery(ctx, runtime, scope, { enabled = false } = {}) 
   return useQuery({
     queryKey: ['accounts-limits', scope.connectionId, scope.profile, scope.epoch, 'analytics-config'],
     enabled: allowed(scope) && Boolean(enabled) && !backendMissing,
-    staleTime: 60000,
-    refetchOnWindowFocus: false,
+    staleTime: 0, gcTime: 0, refetchOnMount: 'always',
+    refetchOnWindowFocus: true,
     retry: false,
     queryFn: async () => {
       await verifyCurrent(runtime, scope);
@@ -1155,7 +1155,7 @@ function AnalyticsSettingsPanel({ configData, saveMutation }) {
   const customPricing = cfg.custom_pricing ?? {};
   const saving = Boolean(saveMutation?.isPending);
   const toggleSource = id => {
-    saveMutation.mutate({ enabled_sources: { ...enabledSources, [id]: !enabledSources[id] } });
+    saveMutation.mutate({ enabled_sources: { ...enabledSources, [id]: enabledSources[id] === false } });
   };
   const toggleOtherProfiles = () => {
     saveMutation.mutate({ include_other_profiles: !includeOtherProfiles });
@@ -1208,7 +1208,7 @@ function AnalyticsSettingsPanel({ configData, saveMutation }) {
           jsx('span', { children: meta?.label || id })
         ]
       }, id)) }),
-      jsxs('label', { className: 'al-check', style: { marginTop: 2 }, children: [
+      configData?.capabilities?.profile_selection ? null : jsxs('label', { className: 'al-check', style: { marginTop: 2 }, children: [
         jsx('input', { type: 'checkbox', 'data-include-other-profiles': 'true', checked: includeOtherProfiles, disabled: saving, onChange: toggleOtherProfiles }),
         jsx('span', { children: 'Include other Hermes profiles (off by default: active profile only)' })
       ] }),
@@ -1264,6 +1264,58 @@ function AnalyticsSettingsPanel({ configData, saveMutation }) {
     ] })
   ] });
 }
+function ProfileScope({ ctx, runtime, scope, configData, save, busy }) {
+  const [open, setOpen] = useState(false);
+  const cfg = configData.config;
+  const cross = cfg.include_other_profiles === true;
+  const saved = cross ? cfg.selected_profiles ?? [] : [];
+  const [draft, setDraft] = useState([]);
+  const active = configData.active_profile;
+  const options = useQuery({
+    queryKey: ['accounts-limits', scope.connectionId, scope.profile, scope.epoch, 'analytics-profiles'],
+    enabled: open && allowed(scope), retry: false, staleTime: 0, gcTime: 0,
+    queryFn: async () => {
+      await verifyCurrent(runtime, scope);
+      assertCurrent(runtime, scope);
+      const result = await ctx.rest('/analytics/profiles', { method: 'GET', timeoutMs: 30000 });
+      assertCurrent(runtime, scope);
+      if (result?.active_profile !== active || !Array.isArray(result.profiles)) throw new Error('Profile changed');
+      return result;
+    }
+  });
+  const names = open && !options.isError && !options.isFetching ? options.data?.profiles ?? [] : [];
+  const selected = names.filter(name => draft.includes(name));
+  const apply = (include, profiles) => {
+    setOpen(false);
+    save.mutate({ include_other_profiles: include, selected_profiles: profiles });
+  };
+  const mode = cfg.selection_unavailable ? 'Selection unavailable — choose again' : !cross ? `Active only · ${active}` : saved.length ? `Selected · ${saved.length}` : 'All sharing profiles';
+  return jsxs('div', { className: 'al-settings-box', children: [
+    jsxs('div', { className: 'al-row', children: [
+      jsx('strong', { children: `Hermes profiles: ${mode}` }),
+      jsx('button', { type:'button', className:'al-btn', disabled:busy, 'data-profile-picker':'true', 'aria-expanded':open,
+        onClick: () => { setDraft(saved); setOpen(!open); }, children:open ? 'Cancel' : 'Choose profiles' }),
+      jsx('button', { type:'button', className:'al-btn', disabled:busy || (!cross && !cfg.selection_unavailable), onClick:() => apply(false, []), children:'Active only' }),
+      jsx('button', { type:'button', className:'al-btn', disabled:busy || (cross && !saved.length), onClick:() => apply(true, []), children:'Include all sharing profiles' })
+    ] }),
+    open ? jsxs('div', { className:'al-row', children:[
+      options.isError ? 'Unable to list profiles. Reopen to retry.' : options.isFetching ? 'Loading…' : null,
+      ...names.map(name => jsxs('label', { className:'al-check', children: [
+        jsx('input', { type:'checkbox', 'data-choose-profile':name, checked:draft.includes(name), disabled:busy,
+          onChange:() => setDraft(prev => prev.includes(name) ? prev.filter(p => p !== name) : [...prev, name]) }),
+        name === active ? `${name} (active)` : name
+      ] }, name)),
+      jsx('button', { type:'button', className:'al-btn', 'data-apply-profiles':'true', disabled:busy || !selected.length,
+        onClick:() => { if (selected.length) apply(true, selected); }, children:`Use selected (${selected.length})` })
+    ] }) : null,
+    jsxs('label', { className:'al-check', children:[
+      jsx('input', { type:'checkbox', 'data-share-usage':'true', checked:cfg.share_usage !== false, disabled:busy,
+        onChange:() => save.mutate({ share_usage:cfg.share_usage === false }) }),
+      `Allow other profiles to include ${active} in analytics on this host`
+    ] }),
+    jsx('div', { className:'al-faint', children:'Only Hermes usage follows this selection. CLI logs are host-wide. Filter to Hermes for profile-only totals. Accounts and routing do not change.' })
+  ] });
+}
 function AnalyticsSection({ ctx, runtime, scope, safe, enabled }) {
   const [windowKey, setWindowKey] = useState('30d');
   const [customRange, setCustomRange] = useState(() => defaultCustomRange());
@@ -1284,9 +1336,9 @@ function AnalyticsSection({ ctx, runtime, scope, safe, enabled }) {
     provider: providerFilter,
     enabled: safe && enabled
   });
-  const configQuery = useAnalyticsConfigQuery(ctx, runtime, scope, { enabled: safe && enabled && showSettings });
+  const configQuery = useAnalyticsConfigQuery(ctx, runtime, scope, { enabled: safe && enabled });
   const saveMutation = useAnalyticsConfigMutation(ctx, runtime, scope);
-  const data = summaryQuery.data;
+  const data = summaryQuery.isError || customInvalid || saveMutation.isPending || summaryQuery.isFetching ? null : summaryQuery.data;
   const totals = data?.totals ?? null;
   const buckets = Array.isArray(data?.buckets) ? data.buckets : [];
   const bySource = Array.isArray(data?.by_source) ? data.by_source : [];
@@ -1318,6 +1370,9 @@ function AnalyticsSection({ ctx, runtime, scope, safe, enabled }) {
     }
   };
   return jsxs('section', { className: 'al-section', 'aria-label': 'Cost and token analytics', 'data-analytics-panel': 'true', children: [
+    safe && enabled && !configQuery.isError && configQuery.data?.capabilities?.profile_selection ? jsx(ProfileScope, {
+      ctx, runtime, scope, configData:configQuery.data, save:saveMutation, busy:refreshing || saveMutation.isPending || configQuery.isFetching
+    }, scopeKey(scope)) : null,
     jsxs('div', { className: 'al-toolbar', children: [
       jsxs('div', { className: 'al-row', children: [
         jsx('div', { className: 'al-seg', children: [
@@ -1417,7 +1472,7 @@ function AnalyticsSection({ ctx, runtime, scope, safe, enabled }) {
       ] }) : null,
       bySource.length ? jsxs('div', { style: { marginBottom: 16 }, children: [
         jsxs('div', { className: 'al-section-head', children: [
-          jsx('h2', { className: 'al-h2', children: 'Detected Local Sources on This Machine' }),
+          jsx('h2', { className: 'al-h2', children: 'Sources on the connected host' }),
           sourceFilter ? jsx('button', { type: 'button', className: 'al-btn al-ghost', onClick: () => setSourceFilter(''), children: 'Clear source filter' }) : jsx('div', { className: 'al-faint', children: 'Click a source card to filter charts & models.' })
         ] }),
         jsx('div', { className: 'al-source-grid', children: bySource.map(src => {
@@ -1598,7 +1653,7 @@ function AccountsPage({ ctx, runtime, scope }) {
       jsx('button', { type: 'button', className: 'al-btn', 'data-retry-backend': 'true', onClick: retryBackend, children: '↻ Retry connection' })
     ] }) : activeTab === 'analytics' ? jsxs('div', { children: [
       message ? jsx('p', { role: 'status', 'aria-live': 'polite', className: 'al-banner al-info', children: message }) : null,
-      jsx(AnalyticsSection, { ctx, runtime, scope, safe, enabled: activeTab === 'analytics' })
+      jsx(AnalyticsSection, { ctx, runtime, scope, safe, enabled: activeTab === 'analytics' }, currentScopeKey)
     ] }) : jsxs('div', { children: [
       jsxs('div', { className: 'al-summary', 'aria-label': 'Accounts in use', children: [
         pill('Codex in use', codexNow, Boolean(data && codexCount > 0)),

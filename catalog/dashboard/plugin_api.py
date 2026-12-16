@@ -27,7 +27,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field, StrictBool, model_validator
 
-PLUGIN_VERSION = '5.0.0'
+PLUGIN_VERSION = '5.1.0'
 EDITION = 'catalog'
 DEFAULT_WEIGHTED_RATIO = (70, 30)
 POOL_RATIO_PRESETS = ((50, 50), (60, 40), (70, 30), (80, 20), (90, 10))
@@ -35,12 +35,8 @@ POOL_RATIO_MIN_PCT = 5
 POOL_RATIO_MAX_PCT = 95
 SUPPORTED_STRATEGIES = ('fill_first', 'round_robin', 'least_used', 'random')
 
-_SECRET_FIELD_SUBSTRINGS = ('token', 'secret', 'key', 'password', 'cookie', 'credential', 'auth_header')
-_SAFE_ROW_FIELDS = (
-    'id', 'label', 'priority', 'auth_type', 'source', 'base_url',
-    'last_status', 'last_status_at', 'last_error_code', 'last_error_reason',
-    'last_error_reset_at', 'request_count', 'status_cleared_at',
-)
+# URLs, raw provider errors and nested metadata may contain credentials.
+_SAFE_ROW_FIELDS = ('id', 'label', 'auth_type', 'last_status')
 
 _ANALYTICS_MOD: Any = None
 _USAGE_CACHE_LOCK = threading.Lock()
@@ -203,11 +199,14 @@ def _sanitize_row(row: Any, index: int) -> dict[str, Any]:
         return {'id': f'slot-{index}', 'label': 'Unlabelled account', 'priority': index}
     clean: dict[str, Any] = {}
     for field in _SAFE_ROW_FIELDS:
-        if field in row:
-            val = row[field]
-            if any(bad in field.lower() for bad in _SECRET_FIELD_SUBSTRINGS):
-                continue
+        val = row.get(field)
+        if isinstance(val, str):
             clean[field] = val
+    for field, fallback in (('priority', 9999), ('request_count', 0)):
+        try:
+            clean[field] = int(row.get(field, fallback))
+        except (ValueError, TypeError, OverflowError):
+            clean[field] = fallback
     if not clean.get('id'):
         clean['id'] = f'slot-{index}'
     if not clean.get('label'):
@@ -229,7 +228,7 @@ def _read_public_pools() -> dict[str, list[dict[str, Any]]]:
         if not isinstance(provider, str) or not isinstance(entries, list) or not entries:
             continue
         sanitized = [_sanitize_row(row, idx) for idx, row in enumerate(entries)]
-        sanitized.sort(key=lambda r: (int(r.get('priority', 9999) or 9999), str(r.get('id', ''))))
+        sanitized.sort(key=lambda r: r['priority'])
         pools[provider] = sanitized
     return pools
 
@@ -436,6 +435,8 @@ class AnalyticsConfigBody(BaseModel):
     retention_days: int | str | None = None
     enabled_sources: dict[str, bool] | None = None
     include_other_profiles: StrictBool | None = None
+    selected_profiles: list[str] | None = None
+    share_usage: StrictBool | None = None
     custom_pricing: dict[str, dict[str, float]] | None = None
     model_aliases: dict[str, str] | None = None
     model_filter: dict[str, Any] | None = None
@@ -446,6 +447,10 @@ class AnalyticsConfigBody(BaseModel):
     def _reject_null_include_other_profiles(self) -> AnalyticsConfigBody:
         if 'include_other_profiles' in self.model_fields_set and self.include_other_profiles is None:
             raise ValueError('include_other_profiles must be a boolean')
+        if 'share_usage' in self.model_fields_set and self.share_usage is None:
+            raise ValueError('share_usage must be a boolean')
+        if 'selected_profiles' in self.model_fields_set and self.selected_profiles is None:
+            raise ValueError('selected_profiles must be a list')
         return self
 
 
@@ -526,7 +531,7 @@ async def get_analytics_summary(
 
 def _build_source_metadata(ua: Any, home: Path, cfg: dict[str, Any]) -> dict[str, dict[str, Any]]:
     allow_other = cfg.get('include_other_profiles') is True
-    locs = ua.discover_source_locations(home, include_other_profiles=allow_other)
+    locs = ua.discover_source_locations(home, include_other_profiles=allow_other, selected_profiles=cfg.get('selected_profiles'))
     out: dict[str, dict[str, Any]] = {}
     for sid, meta in ua.SOURCE_META.items():
         loc = locs[sid]
@@ -539,7 +544,7 @@ def _build_source_metadata(ua: Any, home: Path, cfg: dict[str, Any]) -> dict[str
             'paths_count': len(loc['paths']),
         }
         if sid == 'hermes':
-            entry['profile_scope'] = 'all_profiles' if allow_other else 'active_profile'
+            entry['profile_scope'] = ua.profile_scope(cfg)
         out[sid] = entry
     return out
 
@@ -551,12 +556,18 @@ async def get_analytics_config() -> dict[str, Any]:
     cfg = await asyncio.to_thread(ua.read_analytics_config, home)
     sources = await asyncio.to_thread(_build_source_metadata, ua, home, cfg)
     return {
-        'config': cfg,
+        'config': ua.public_analytics_config(home, cfg),
+        'active_profile': ua.active_profile_name(home),
+        'capabilities': {'profile_selection': True},
         'sources': sources,
         'default_pricing': ua.DEFAULT_MODEL_PRICING,
         'all_sources': list(ua.ALL_SOURCE_KEYS),
     }
 
+
+@router.get('/analytics/profiles')
+async def get_analytics_profiles() -> dict[str, Any]:
+    return await asyncio.to_thread(_load_analytics().list_eligible_profiles, _hermes_home())
 
 @router.post('/analytics/config')
 async def post_analytics_config(body: AnalyticsConfigBody) -> dict[str, Any]:
@@ -573,7 +584,9 @@ async def post_analytics_config(body: AnalyticsConfigBody) -> dict[str, Any]:
     except ValueError as err:
         raise HTTPException(status_code=422, detail=str(err)) from None
     sources = await asyncio.to_thread(_build_source_metadata, ua, home, updated)
-    return {'ok': True, 'config': updated, 'sources': sources}
+    return {'ok': True, 'config': ua.public_analytics_config(home, updated), 'sources': sources,
+            'active_profile': ua.active_profile_name(home),
+            'capabilities': {'profile_selection': True}}
 
 
 @router.get('/inventory')
