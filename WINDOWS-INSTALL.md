@@ -1,8 +1,8 @@
-# Accounts & Limits — Windows Install (v5.1.0)
+# Accounts & Limits — Windows Install (v5.2.0)
 
 This installer is **standalone only**. If the serving host uses Hermes Market, install the same Market edition in Desktop. To update an approved pin, use `hermes plugins update accounts-limits` on the serving host. Do not copy standalone files over the Market package.
 
-## What’s new in 5.1.0
+## What’s new in 5.2.0
 - Choose the active profile, an exact selection, or all sharing profiles. Control sharing from the source profile. CLI logs remain host-wide. YTD and custom calendar ranges use available history.
 
 ## Standalone features

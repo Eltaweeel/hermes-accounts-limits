@@ -1,4 +1,4 @@
-# Accounts & Limits for Hermes (`v5.1.0`)
+# Accounts & Limits for Hermes (`v5.2.0`)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](../LICENSE)
 
@@ -7,6 +7,15 @@
 Unified multi-provider account inventory, **live subscription limits**, **weighted ratio previews**, and **90-day cost, token & prompt-cache analytics** for **Hermes Desktop** and **Hermes Agent**.
 
 ## Choose the right host and scope
+
+### 5.2 · Reading a report
+
+- Use **Hermes profiles** for active only, an exact selection, or all sharing profiles on the connected host. Use **Subscription** separately to inspect accounts. A display filter never changes routing. Subscription-level analytics require the active profile and Hermes source. We do not assign provider totals to a subscription, infer past use from a pin, or merge names across machines.
+- The comparison uses the preceding equal-length calendar range (or the preceding 24 hourly buckets). Missing previous activity is not a measured zero. Profile rows include Hermes only. A 30-day projection extrapolates the displayed range, including partial days, when priced and not clipped. Limit estimates assume a constant pace in recognized five-hour or weekly windows; they are not provider guarantees.
+- The USD budget applies to the **displayed report**, not a bill or a spending cap. In-app alerts start at 80% and 100%; zero disables them. Unpriced models can make estimates too low. CSV and Excel exports contain separate breakdowns of the same total; do not sum across sections.
+- On request, native file saves stage a private report in `$HERMES_HOME/account-controls/exports/` on the serving host. Each save removes staged reports older than a day and keeps at most ten, including the new one. Delete unneeded copies manually; privacy changes cannot recall exported reports. Older hosts may instead provide a copyable result. Only the active profile’s `account-controls/account-hours.sqlite3` is consulted for a subscription filter, if present. No account data is read from another profile’s ledger.
+
+**Market boundary.** This edition does not install a runtime observer or route individual chats. It can filter by verified observations previously recorded on this profile by the standalone edition. A fresh Market installation with provider-only historical counters shows account history as unavailable. Use the provider filter instead.
 
 - **Market:** use `catalog/` for both the Desktop UI and the connected host's backend. Install from Hermes Market and enable on the serving profile. For remote use, the laptop displays the connected server's usage; nothing merges the laptop and server databases. Switch the Desktop connection to change machines. Do not mix the standalone UI and the Market backend: `/accounts` is a standalone route. If the page shows 404, verify the connection, profile and both editions, then reload Desktop plugins and retry.
 - **Standalone:** use the repository root on both sides only if you need additional account routing controls. The installers at the repository root install the standalone edition, not the Market edition.

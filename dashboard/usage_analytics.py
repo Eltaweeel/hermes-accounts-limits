@@ -116,6 +116,27 @@ _CONTEXT_SUFFIX_RE = re.compile(r'\[[^\]]+\]$')
 _DATE_SUFFIX_RE = re.compile(r'-20\d{6}$')
 
 
+def record_account_usage(home, provider, account, model, stats):
+    """Standalone observer only. Never save a chat ID, label, request or credential."""
+    from contextlib import closing
+    cfg = read_analytics_config(home)
+    if not cfg['enabled_sources'].get('hermes', True):
+        return
+    path = _account_db(home)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    now = time.time()
+    with closing(sqlite3.connect(path, timeout=0.1)) as db, db:
+        if os.name == 'posix':
+            path.chmod(0o600)
+        db.execute('CREATE TABLE IF NOT EXISTS hours(tag TEXT, hour TEXT, model TEXT, i INTEGER, cached INTEGER, writes INTEGER, o INTEGER, reasoning INTEGER, turns INTEGER, PRIMARY KEY(tag,hour,model))')
+        db.execute('DELETE FROM hours WHERE hour < ?', (_cutoff(now, cfg),))
+        counts = [max(0, int(stats.get(key) or 0)) for key in ('input_tokens', 'cached_input_tokens', 'cache_creation_tokens', 'output_tokens', 'reasoning_tokens')]
+        db.execute('''INSERT INTO hours VALUES (?,?,?,?,?,?,?,?,1)
+                   ON CONFLICT(tag,hour,model) DO UPDATE SET i=i+excluded.i, cached=cached+excluded.cached,
+                   writes=writes+excluded.writes, o=o+excluded.o, reasoning=reasoning+excluded.reasoning, turns=turns+1''',
+                   (_account_tag(provider, account), _hour_key_utc(now), model, *counts))
+
+
 def analytics_config_path(home: Path | str | None = None) -> Path:
     return _rt.controls_dir(home) / 'analytics-config.json'
 
@@ -236,6 +257,7 @@ def default_analytics_config() -> dict[str, Any]:
         'include_other_profiles': False,
         'selected_profiles': [],
         'share_usage': True,
+        'budget_usd': 0.0,
         'retention_days': DEFAULT_RETENTION_DAYS,
         'custom_pricing': {},
         'model_aliases': {},
@@ -257,6 +279,9 @@ def normalize_analytics_config(raw: Any) -> dict[str, Any]:
 
     # include_other_profiles: explicit boolean true only (off by default)
     base['include_other_profiles'] = raw.get('include_other_profiles') is True
+    budget = raw.get('budget_usd')
+    if type(budget) in (float, int) and 0 <= budget <= 1e9:
+        base['budget_usd'] = float(budget)
     base['share_usage'] = raw.get('share_usage', True) is True
     selected = raw.get('selected_profiles', [])
     if isinstance(selected, list) and all(isinstance(n, str) for n in selected) and len(set(selected)) == len(selected):
@@ -357,6 +382,9 @@ def read_analytics_config(home: Path | str | None = None) -> dict[str, Any]:
 def write_analytics_config(home: Path | str | None, patch_doc: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(patch_doc, dict):
         raise ValueError('Invalid analytics configuration')
+    budget = patch_doc.get('budget_usd', 0)
+    if type(budget) not in (int, float) or not 0 <= budget <= 1e9:
+        raise ValueError('Invalid report budget')
     if 'share_usage' in patch_doc and type(patch_doc['share_usage']) is not bool:
         raise ValueError('share_usage must be a boolean')
     if 'selected_profiles' in patch_doc:
@@ -369,7 +397,7 @@ def write_analytics_config(home: Path | str | None, patch_doc: dict[str, Any]) -
     with _rt.portable_file_lock(path, timeout=5.0):
         cur = normalize_analytics_config(_rt._read_json_unlocked(path, {}))
         if isinstance(patch_doc, dict):
-            for key in ('enabled_sources', 'include_other_profiles', 'selected_profiles', 'share_usage', 'retention_days', 'custom_pricing', 'model_aliases', 'model_filter'):
+            for key in ('enabled_sources', 'include_other_profiles', 'selected_profiles', 'share_usage', 'budget_usd', 'retention_days', 'custom_pricing', 'model_aliases', 'model_filter'):
                 if key in patch_doc:
                     if key == 'enabled_sources' and isinstance(patch_doc[key], dict):
                         merged = dict(cur['enabled_sources'])
@@ -1377,6 +1405,152 @@ def _parse_iso_date(raw: str | None, field_name: str) -> date:
         raise ValueError(f'Invalid {field_name} {raw!r}: {err}') from None
 
 
+def limit_forecast(label, used, resets_at, now=None):
+    """Linear projection for known fixed windows, only when depletion precedes reset."""
+    duration = {'5h': 5, '5hour': 5, '5hours': 5, 'weekly': 168, '7d': 168, '7days': 168}.get(
+        re.sub(r'[ -]', '', str(label).strip().lower()))
+    if not duration or type(used) not in (int, float) or not 0 < used < 100:
+        return None
+    try:
+        reset = datetime.fromisoformat(str(resets_at).replace('Z', '+00:00'))
+        if reset.tzinfo is None:
+            return None
+        reset = reset.astimezone(timezone.utc)
+        now = now or datetime.now(timezone.utc)
+        start = reset - timedelta(hours=duration)
+        if start + timedelta(minutes=5) <= now < reset:
+            projection = start + (now - start) * (100 / used)
+            if projection < reset:
+                return projection.isoformat()
+    except (ValueError, TypeError, OverflowError, OSError):
+        pass
+    return None
+
+
+def account_options(home, inventory):
+    rows = []
+    for p in inventory.get('providers', []):
+        provider = str(p.get('provider') or '')
+        for item in p.get('accounts') or []:
+            key = str(item.get('id') or item.get('key') or '')
+            if key and provider:
+                rows.append({'provider': provider, 'id': key,
+                             'provider_label': p.get('display_name') or p.get('label') or provider,
+                             'label': item.get('label') or key})
+    return {'active_profile': active_profile_name(home), 'accounts': rows}
+
+
+def require_account(options, provider, account):
+    if not any(row['provider'] == provider and row['id'] == account for row in options['accounts']):
+        raise ValueError('Choose an account from the active provider and profile.')
+
+
+def _account_tag(provider, account):
+    import hashlib
+    return hashlib.sha256(json.dumps([provider, account]).encode()).hexdigest()
+
+
+def _account_db(home):
+    path = analytics_config_path(home).with_name('account-hours.sqlite3')
+    _assert_local_storage(home, path)
+    if path.exists() and path.stat().st_nlink != 1:
+        raise ValueError('Unsafe account storage path')
+    return path
+
+
+def _cutoff(ts, cfg):
+    retention = cfg['retention_days']
+    return '' if retention == 'unlimited' else _hour_key_utc(ts - int(retention) * 86400)
+
+
+def _observations(home, provider, account, cutoff):
+    from contextlib import closing
+    path = _account_db(home)
+    hourly = {}
+    if path.is_file():
+        with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=1)) as db:
+            for hour, model, i, cr, cw, o, reasoning, turns in db.execute(
+                'SELECT hour, model, i, cached, writes, o, reasoning, turns FROM hours WHERE tag=? AND hour>=?',
+                (_account_tag(provider, account), cutoff)):
+                hourly.setdefault(hour, {}).setdefault(provider, {})[model] = {
+                    'input_tokens': i, 'cached_input_tokens': cr, 'cache_creation_tokens': cw,
+                    'output_tokens': o, 'reasoning_tokens': reasoning, 'turns': turns}
+    return {'source': 'hermes', 'by_provider_hourly': hourly}
+
+
+def _workbook(rows):
+    """Minimal OOXML with numeric cells and inert inline strings (no formulas)."""
+    import io
+    import zipfile
+    from html import escape
+    pkg = 'http://schemas.openxmlformats.org/package/2006'
+    doc = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
+    sheet = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'
+    mime = 'application/vnd.openxmlformats-officedocument.spreadsheetml.'
+    def rel(kind, target):
+        return f'<Relationships xmlns="{pkg}/relationships"><Relationship Id="rId1" Type="{doc}/{kind}" Target="{target}"/></Relationships>'
+    def cell(value):
+        if type(value) in (float, int):
+            return f'<c><v>{value}</v></c>'
+        return f'<c t="inlineStr"><is><t>{escape(str(value))}</t></is></c>'
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, 'w', compression=zipfile.ZIP_DEFLATED) as z:
+        z.writestr('[Content_Types].xml', f'<Types xmlns="{pkg}/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/xl/workbook.xml" ContentType="{mime}sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="{mime}worksheet+xml"/></Types>')
+        z.writestr('_rels/.rels', rel('officeDocument', 'xl/workbook.xml'))
+        z.writestr('xl/_rels/workbook.xml.rels', rel('worksheet', 'worksheets/sheet1.xml'))
+        z.writestr('xl/workbook.xml', f'<workbook xmlns="{sheet}" xmlns:r="{doc}"><sheets><sheet name="Usage" sheetId="1" r:id="rId1"/></sheets></workbook>')
+        data = ''.join('<row>' + ''.join(map(cell, row)) + '</row>' for row in rows)
+        z.writestr('xl/worksheets/sheet1.xml', f'<worksheet xmlns="{sheet}"><sheetData>{data}</sheetData></worksheet>')
+    return buf.getvalue()
+
+
+def stage_report(home, report):
+    """Private staging area for native Desktop save dialogs. No caller-supplied path."""
+    import base64
+    import tempfile
+    path = analytics_config_path(home)
+    _assert_local_storage(home, path)
+    folder = path.parent / 'exports'
+    _assert_local_storage(home, folder)
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    prior = sorted((p for p in folder.iterdir() if re.fullmatch(r'usage-[a-zA-Z0-9_-]+[.](?:csv|xlsx)', p.name)
+                    and not p.is_symlink() and p.is_file()), key=lambda p: p.stat().st_mtime, reverse=True)
+    for i, old in enumerate(prior):
+        if i >= 9 or old.stat().st_mtime < time.time() - 86400:
+            old.unlink(missing_ok=True)
+    ext = Path(report['filename']).suffix
+    with tempfile.NamedTemporaryFile(prefix='usage-', suffix=ext, dir=folder, delete=False) as out:
+        out.write(base64.b64decode(report['base64']))
+    return {'stored_path': str(Path(out.name).absolute()), 'filename': report['filename']}
+
+
+def export_report(summary, fmt):
+    import base64
+    import csv
+    import io
+    if fmt not in ('csv', 'xlsx'):
+        raise ValueError('Choose csv or xlsx.')
+    if summary['account_attribution'] == 'unavailable':
+        raise ValueError('No attributable account history to export.')
+    rows = [['Breakdown', 'Name', 'Tokens', 'USD', 'Attribution', 'Timezone', 'Retention clipped']]
+    def append(kind, name, row):
+        text = re.sub(r'[\x00-\x1f\ud800-\udfff\ufffe\uffff]', ' ', str(name))[:1000]
+        rows.append([kind, text, row['total_tokens'], row['cost_usd'], summary['account_attribution'], summary['time_zone'], str(summary['retention_clipped'])])
+    append('Total', summary['start_date'] + ' to ' + summary['end_date'], summary['totals'])
+    for kind, field, items in [('Period (UTC if hourly)', 'key', summary['buckets']), ('Model', 'model', summary['by_model']), ('Hermes profile', 'profile', summary['insights']['by_profile'])]:
+        for row in items:
+            append(kind, row[field], row)
+    if fmt == 'csv':
+        out = io.StringIO(newline='')
+        writer = csv.writer(out, quoting=csv.QUOTE_ALL)
+        for row in rows:
+            writer.writerow(["'" + v if isinstance(v, str) and v.lstrip().startswith(('=', '+', '-', '@')) else v for v in row])
+        payload, mime = out.getvalue().encode('utf-8-sig'), 'text/csv'
+    else:
+        payload, mime = _workbook(rows), 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    return {'filename': f"usage-{summary['start_date']}-{summary['end_date']}.{fmt}", 'mime': mime,
+            'base64': base64.b64encode(payload).decode('ascii')}
+
 def build_usage_summary(
     hermes_home: Path | str | None = None,
     *,
@@ -1387,6 +1561,7 @@ def build_usage_summary(
     tz: str | None = None,
     source_filter: str | None = None,
     provider_filter: str | None = None,
+    account_filter: str | None = None,
     refresh: bool = False,
     now_ts: float | None = None,
 ) -> dict[str, Any]:
@@ -1403,16 +1578,16 @@ def build_usage_summary(
     bucket_keys: list[str] = []
     bucket_labels: dict[str, str] = {}
     if resolution == 'hourly':
-        end_hour = now_local.replace(minute=0, second=0, microsecond=0)
+        end_hour = datetime.fromtimestamp(ts, timezone.utc).replace(minute=0, second=0, microsecond=0)
         start_dt = end_hour - timedelta(hours=23)
-        start_day = start_dt.date()
-        end_day = end_hour.date()
+        start_day = start_dt.astimezone(tz_obj).date()
+        end_day = now_local.date()
         for i in range(24):
             dt_i = start_dt + timedelta(hours=i)
             # DST-safe UTC hour key for lookup, local label for display
             bk = dt_i.astimezone(timezone.utc).strftime('%Y-%m-%dT%H')
             bucket_keys.append(bk)
-            bucket_labels[bk] = dt_i.strftime('%H:00')
+            bucket_labels[bk] = dt_i.astimezone(tz_obj).strftime('%H:%M')
         since_utc_hour = bucket_keys[0]
         until_utc_hour = bucket_keys[-1]
     else:
@@ -1421,6 +1596,8 @@ def build_usage_summary(
                 raise ValueError('Custom window requires both start_date and end_date in YYYY-MM-DD format.')
             start_day = _parse_iso_date(start_date, 'start_date')
             end_day = _parse_iso_date(end_date, 'end_date')
+            if start_day.year < 1000 or end_day.year == 9999:
+                raise ValueError('Date outside supported range')
             if start_day > end_day:
                 raise ValueError('start_date must be on or before end_date.')
             num_days = (end_day - start_day).days + 1
@@ -1445,6 +1622,9 @@ def build_usage_summary(
         until_utc_hour = (datetime(end_day.year, end_day.month, end_day.day, 23, tzinfo=timezone.utc) + timedelta(hours=14)).strftime('%Y-%m-%dT%H')
 
     cfg = read_analytics_config(hermes_home)
+    if account_filter is not None and (not account_filter or not provider_filter or provider_filter.strip().lower() in ('', 'all')
+                                       or source_filter != 'hermes' or cfg.get('include_other_profiles') is True):
+        raise ValueError('Choose the active profile, Hermes source, and account provider.')
     cache, locations, files_scanned = refresh_and_load_cache(
         hermes_home,
         user_home=user_home,
@@ -1453,6 +1633,20 @@ def build_usage_summary(
         now_ts=ts,
     )
 
+    if resolution == 'hourly':
+        prev_start = (start_dt - timedelta(hours=24)).astimezone(tz_obj).date()
+        prev_end = (start_dt - timedelta(hours=1)).astimezone(tz_obj).date()
+        prev_first = (start_dt - timedelta(hours=24)).strftime('%Y-%m-%dT%H')
+        prev_last = (start_dt - timedelta(hours=1)).strftime('%Y-%m-%dT%H')
+        prev_since = prev_first
+    else:
+        prev_start = start_day - timedelta(days=num_days)
+        prev_end = start_day - timedelta(days=1)
+        prev_first, prev_last = prev_start.isoformat(), prev_end.isoformat()
+        prev_since = (datetime.combine(prev_start, datetime.min.time(), timezone.utc) - timedelta(hours=14)).strftime('%Y-%m-%dT%H')
+    previous = {'start_date': prev_start.isoformat(), 'end_date': prev_end.isoformat(),
+                'total_tokens': 0, 'cost_usd': 0.0, 'retention_clipped': False}
+    profile_totals = defaultdict(lambda: {'total_tokens': 0, 'cost_usd': 0.0})
     bucket_set = set(bucket_keys)
     aliases = cfg['model_aliases']
     custom_pricing = cfg['custom_pricing']
@@ -1500,6 +1694,9 @@ def build_usage_summary(
     allowed_hermes_dbs = {str(p.resolve()) for p in _allowed_profile_dbs(hermes_home, cfg)}
     raw_cf = cache.get('files') if isinstance(cache, dict) else None
     cache_files: dict[str, Any] = raw_cf if isinstance(raw_cf, dict) else {}
+    if account_filter is not None:
+        cache_files = {'hermes::' + db: _observations(hermes_home, prov_filter_clean, account_filter, _cutoff(ts, cfg))
+                       for db in allowed_hermes_dbs if cfg['enabled_sources'].get('hermes', True)}
     for fkey, entry in cache_files.items():
         if not isinstance(entry, dict):
             continue
@@ -1509,6 +1706,8 @@ def build_usage_summary(
         if src_id == 'hermes' and str(fkey).removeprefix('hermes::') not in allowed_hermes_dbs:
             continue
         if not cfg['enabled_sources'].get(src_id, True):
+            continue
+        if src_filter_clean not in (None, 'all', src_id):
             continue
         by_prov_hourly = entry.get('by_provider_hourly') if src_id == 'hermes' else None
         if isinstance(by_prov_hourly, dict):
@@ -1590,7 +1789,7 @@ def build_usage_summary(
                 continue
             hourly_iter = list(hourly.items())
         for hk_utc, models_map in hourly_iter:
-            if hk_utc < since_utc_hour or hk_utc > until_utc_hour:
+            if hk_utc < prev_since or hk_utc > until_utc_hour:
                 continue
             if resolution == 'hourly':
                 bk = hk_utc
@@ -1600,7 +1799,8 @@ def build_usage_summary(
                     bk = dt_utc.astimezone(tz_obj).date().isoformat()
                 except ValueError:
                     continue
-            if bk not in bucket_set:
+            is_previous = prev_first <= bk <= prev_last
+            if not is_previous and bk not in bucket_set:
                 continue
             if not isinstance(models_map, dict):
                 continue
@@ -1629,6 +1829,14 @@ def build_usage_summary(
                     custom_pricing=custom_pricing,
                     recorded_cost_usd=rec_cost,
                 )
+                if is_previous:
+                    previous['total_tokens'] += tok_total
+                    previous['cost_usd'] += cost_usd
+                    continue
+                if src_id == 'hermes':
+                    name = active_profile_name(Path(fkey.removeprefix('hermes::')).parent)
+                    profile_totals[name]['total_tokens'] += tok_total
+                    profile_totals[name]['cost_usd'] += cost_usd
                 if pricing_src == 'unpriced':
                     unpriced_models.add(model_name)
                 delta = {
@@ -1816,6 +2024,23 @@ def build_usage_summary(
         except (TypeError, ValueError):
             retention_clipped = False
 
+    current_cfg = read_analytics_config(hermes_home)
+    if cfg != current_cfg or allowed_hermes_dbs != {str(p.resolve()) for p in _allowed_profile_dbs(hermes_home, current_cfg)}:
+        raise ValueError('Analytics scope changed. Refresh the report.')
+    if cfg['retention_days'] != 'unlimited':
+        earliest = ts - int(cfg['retention_days']) * 86400
+        previous['retention_clipped'] = (prev_first < _hour_key_utc(earliest) if resolution == 'hourly' else
+                                         prev_start <= datetime.fromtimestamp(earliest, tz_obj).date())
+    previous['cost_usd'] = round(previous['cost_usd'], 6)
+    budget = cfg['budget_usd']
+    cost = totals['cost_usd']
+    alert = 'off' if not budget else 'exceeded' if cost >= budget else 'warning' if cost >= budget * 0.8 else 'ok'
+    forecast = None
+    if total_tokens and not unpriced_models and not retention_clipped and end_day <= now_local.date():
+        forecast = round(cost * 30 / (1 if resolution == 'hourly' else num_days), 4)
+    insights = {'previous': previous if previous['total_tokens'] else None, 'forecast_30d_usd': forecast,
+                'budget_usd': budget, 'budget_alert': alert,
+                'by_profile': [dict(profile=k, **v) for k, v in sorted(profile_totals.items())]}
     scan_ms = int((time.monotonic() - t0) * 1000)
     return {
         'contract_version': ANALYTICS_CONTRACT_VERSION,
@@ -1829,6 +2054,8 @@ def build_usage_summary(
         'scan_duration_ms': scan_ms,
         'retention_days': cfg['retention_days'],
         'retention_clipped': retention_clipped,
+        'insights': insights,
+        'account_attribution': ('observed' if total_tokens else 'unavailable') if account_filter else 'aggregate',
         'provider_filter': prov_filter_clean,
         'totals': totals_out,
         'buckets': buckets_out,

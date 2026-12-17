@@ -27,7 +27,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field, StrictBool, model_validator
 
-PLUGIN_VERSION = '5.1.0'
+PLUGIN_VERSION = '5.2.0'
 EDITION = 'catalog'
 DEFAULT_WEIGHTED_RATIO = (70, 30)
 POOL_RATIO_PRESETS = ((50, 50), (60, 40), (70, 30), (80, 20), (90, 10))
@@ -340,6 +340,7 @@ def _snapshot_to_dict(provider: str, snap: Any) -> dict[str, Any]:
             'used_percent': round(float(used), 1) if used is not None else None,
             'remaining_percent': round(float(remaining), 1) if remaining is not None else None,
             'resets_at': resets_at,
+            'estimated_limit_at': _load_analytics().limit_forecast(getattr(win, 'label', ''), used, resets_at),
         })
     unavail = getattr(snap, 'unavailable_reason', None)
     unavail_str = str(unavail).strip()[:240] if isinstance(unavail, str) and unavail.strip() else None
@@ -437,6 +438,7 @@ class AnalyticsConfigBody(BaseModel):
     include_other_profiles: StrictBool | None = None
     selected_profiles: list[str] | None = None
     share_usage: StrictBool | None = None
+    budget_usd: float | None = Field(default=None, ge=0, le=1e9, strict=True, allow_inf_nan=False)
     custom_pricing: dict[str, dict[str, float]] | None = None
     model_aliases: dict[str, str] | None = None
     model_filter: dict[str, Any] | None = None
@@ -447,6 +449,8 @@ class AnalyticsConfigBody(BaseModel):
     def _reject_null_include_other_profiles(self) -> AnalyticsConfigBody:
         if 'include_other_profiles' in self.model_fields_set and self.include_other_profiles is None:
             raise ValueError('include_other_profiles must be a boolean')
+        if 'budget_usd' in self.model_fields_set and self.budget_usd is None:
+            raise ValueError('Provide a numeric budget')
         if 'share_usage' in self.model_fields_set and self.share_usage is None:
             raise ValueError('share_usage must be a boolean')
         if 'selected_profiles' in self.model_fields_set and self.selected_profiles is None:
@@ -501,6 +505,32 @@ async def set_strategy(body: StrategyBody) -> dict[str, Any]:
     return {'ok': True, 'provider': provider, 'strategy': strategy}
 
 
+@router.get('/analytics/accounts')
+async def analytics_accounts():
+    home = _hermes_home()
+    return _load_analytics().account_options(home, await asyncio.to_thread(_build_status, home))
+
+
+@router.get('/analytics/export')
+async def export(format: str, window: str = '30d', start_date: str | None = None,
+                 end_date: str | None = None, tz: str = 'UTC', source: str | None = None,
+                 provider: str | None = None, account: str | None = None, refresh: bool = False):
+    summary = await get_analytics_summary(window, start_date, end_date, tz, source, provider, account, refresh)
+    try:
+        return await asyncio.to_thread(_load_analytics().export_report, summary, format)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+
+
+@router.post('/analytics/export')
+async def save_export(format: str, window: str = '30d', start_date: str | None = None,
+                      end_date: str | None = None, tz: str = 'UTC', source: str | None = None,
+                      provider: str | None = None, account: str | None = None):
+    home = _hermes_home()
+    report = await export(format, window, start_date, end_date, tz, source, provider, account)
+    return await asyncio.to_thread(_load_analytics().stage_report, home, report)
+
+
 @router.get('/analytics/summary')
 async def get_analytics_summary(
     window: str = Query('30d', pattern='^(24h|7d|30d|90d|ytd|custom)$'),
@@ -509,14 +539,18 @@ async def get_analytics_summary(
     tz: str = Query('UTC', max_length=64),
     source: str | None = Query(None, max_length=64),
     provider: str | None = Query(None, max_length=80),
+    account: str | None = None,
     refresh: bool = Query(False),
 ) -> dict[str, Any]:
     home = _hermes_home()
     ua = _load_analytics()
     try:
+        if account is not None:
+            ua.require_account(await analytics_accounts(), provider, account)
         return await asyncio.to_thread(
             ua.build_usage_summary,
             home,
+            account_filter=account,
             window=window,
             start_date=start_date,
             end_date=end_date,
