@@ -95,14 +95,13 @@ def _load_runtime():
 
 def _active_session_ids(extra_ids: list[str | None] | None = None) -> list[str]:
     rt = _load_runtime()
-    ids: list[str | None] = []
+    # An explicit chat must never inherit the ambient chat's binding or telemetry.
+    if extra_ids:
+        return rt._normalize_session_ids(extra_ids)
     override = getattr(_SESSION_OVERRIDE, 'ids', None)
     if isinstance(override, (list, tuple)):
-        ids.extend(override)
-    if extra_ids:
-        ids.extend(extra_ids)
-    ids.extend(rt.current_session_ids())
-    return rt._normalize_session_ids(ids)
+        return rt._normalize_session_ids(override)
+    return rt._normalize_session_ids(rt.current_session_ids())
 
 
 def _entry_to_dict(entry: Any) -> dict[str, Any]:
@@ -202,6 +201,43 @@ def _detect_core_version() -> str | None:
 
 def get_hooks_state() -> dict[str, Any]:
     return {'installed': _HOOKS_INSTALLED, 'seam': _HOOKS_SEAM}
+
+
+def _observe_usage(core):
+    """Record only unambiguous per-reply usage. Never guess from a pin or pool.current()."""
+    from functools import wraps
+    original = core.add_session_usage
+    if getattr(original, '__accounts_limits__', False):
+        return
+    spec = importlib.util.spec_from_file_location('accounts_limits_observer', Path(__file__).parent / 'dashboard' / 'usage_analytics.py')
+    if spec is None or spec.loader is None:
+        raise ImportError('Missing analytics engine')
+    ua = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ua)
+
+    @wraps(original)
+    def observe(agent, usage, *args, **kwargs):
+        result = original(agent, usage, *args, **kwargs)
+        try:
+            pool = getattr(agent, '_credential_pool', None)
+            cid = getattr(agent, '_credential_pool_entry_id', None)
+            if not isinstance(cid, str) or not cid or not pool or pool.provider != agent.provider:
+                return result
+            if getattr(agent, '_fallback_activated', False) or hasattr(getattr(agent, 'client', None), 'consume_reference_usage'):
+                return result
+            if not getattr(agent, 'api_key', None) or pool.entry_id_for_api_key(agent.api_key) != cid:
+                return result
+            ua.record_account_usage(_load_runtime().default_hermes_home(), agent.provider, cid, agent.model, {
+                'input_tokens': getattr(usage, 'input_tokens', 0), 'output_tokens': getattr(usage, 'output_tokens', 0),
+                'cached_input_tokens': getattr(usage, 'cache_read_tokens', 0),
+                'cache_creation_tokens': getattr(usage, 'cache_write_tokens', 0),
+                'reasoning_tokens': getattr(usage, 'reasoning_tokens', 0),
+            })
+        except Exception:
+            _warn_once('observer', 'accounts-limits: skipped an account usage observation')
+        return result
+    setattr(observe, '__accounts_limits__', True)
+    core.add_session_usage = observe
 
 
 def _install_hooks() -> None:
@@ -519,6 +555,10 @@ def _install_hooks() -> None:
             for mod in revert_targets:
                 mod._revert_credential_rotation = _v4_revert_credential_rotation
 
+        try:
+            _observe_usage(importlib.import_module('agent.turn_usage'))
+        except Exception:
+            _warn_once('observer_setup', 'accounts-limits: account observations unavailable')
         _HOOKS_INSTALLED = True
         rt.write_runtime_hooks_status(installed=True, seam=_HOOKS_SEAM or 'unknown', core_version=core_version)
         logger.info(

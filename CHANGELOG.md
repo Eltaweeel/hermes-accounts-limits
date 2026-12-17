@@ -2,7 +2,12 @@
 
 All notable changes to **Accounts & Limits** are documented in this file.
 
-## [Unreleased]
+## [5.2.0]
+
+- Restore the original cards, meters, tabs and detailed analytics layout. Add separate profile and subscription controls. Repair Desktop SDK calls and keep Market and standalone routes distinct.
+- Compare periods and sharing profiles, show local report budget alerts, project cost and known allowance windows, and export CSV or XLSX.
+- Standalone: isolate explicit chat bindings from ambient session IDs and record verified usage in a profile-local hourly ledger. No account attribution is inferred from historical provider totals.
+- Market: active profile by default, sharing controls, read-only account history where available. No agent runtime overrides.
 
 ### Added
 - **YTD & Custom Date Range Analytics (`dashboard/usage_analytics.py`, `catalog/dashboard/usage_analytics.py`, `desktop/plugin.js`, `catalog/desktop/plugin.js`, `accounts_usage_cli.py`):** Added `ytd` (year-to-date) and `custom` (`start_date`/`end_date` `YYYY-MM-DD`) analytics windows alongside `24h`, `7d`, `30d`, and `90d`, with inline date pickers, range validation, `retention_clipped` notices, and CLI `--start-date` / `--end-date` flags.

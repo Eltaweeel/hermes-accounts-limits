@@ -4,7 +4,7 @@ import hashlib
 import json
 import zipfile
 
-VERSION = '5.0.0'
+VERSION = '5.2.0'
 ROOT = Path(__file__).resolve().parent
 DIST = ROOT / 'dist'
 

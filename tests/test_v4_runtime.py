@@ -231,6 +231,21 @@ class V4RuntimeTests(unittest.TestCase):
         self.assertEqual(c1.id, "acct01")
         self.assertEqual(c2.id, "acct02")
 
+        # Enter the same turn-start seam as a cached Hermes agent, not just pool.select().
+        from types import SimpleNamespace
+        from agent.agent_runtime_helpers import restore_primary_runtime
+        from concurrent.futures import ThreadPoolExecutor
+        def start_chat(session):
+            moved = []
+            agent = SimpleNamespace(_fallback_activated=False, _credential_pool=pool,
+                                    _credential_pool_entry_id=None, session_id=session,
+                                    provider='openai-codex', model='gpt-5',
+                                    _swap_credential=lambda entry: moved.append(entry.id))
+            restore_primary_runtime(agent)
+            return moved
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            self.assertEqual(list(executor.map(start_chat, ['stored-1', 'rt-2'])), [['acct01'], ['acct02']])
+
         # A legacy pin recorded the old letter, but the ID is authoritative.
         self.rt.set_session_binding(self.hermes_home, session_id='moved', provider='openai-codex',
                                     account='A', account_id='acct02')

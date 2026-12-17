@@ -42,6 +42,11 @@ done
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+if [[ -f "$HERMES_HOME/plugins/accounts-limits/.hermes-catalog.json" ]]; then
+  echo "Accounts & Limits is managed by Hermes Market. Use hermes plugins update accounts-limits instead of overwriting it with the standalone edition." >&2
+  exit 1
+fi
+
 FULL_INSTALLED=0
 if [[ "$DESKTOP_ONLY" -eq 0 && -f "$SCRIPT_DIR/dashboard/plugin_api.py" ]]; then
   PLUGIN_DIR="$HERMES_HOME/plugins/accounts-limits"
