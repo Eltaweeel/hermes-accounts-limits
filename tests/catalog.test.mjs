@@ -5,7 +5,7 @@ import { SourceTextModule, SyntheticModule, createContext } from 'node:vm';
 
 const source = await readFile(new URL('../catalog/desktop/plugin.js', import.meta.url), 'utf8');
 let activeRender;
-function harness(responses = {}) {
+function harness(responses = {}, opts = {}) {
   const calls = [], queries = [], mutations = [], navigations = [];
   let connection = 'server-one', profile = 'default';
   const host = { state: { connectionId: { get: () => connection }, profile: { get: () => profile }, focusedSessionOwner: { get: () => responses.owner ?? null } }, navigate: p => navigations.push(p) };
@@ -14,10 +14,11 @@ function harness(responses = {}) {
   const slots = new Map(); let current, index = 0;
   const renderComponent = node => { if (typeof node?.type !== 'function') return node; current = node.type; index = 0; return renderComponent(node.type(node.props)); };
   const sdk = { host, useValue: atom => atom.get(), useQueryClient: () => queryClient,
-    useQuery: opts => { queries.push(opts); const value = responses[opts.queryKey[1]]; return { data: value instanceof Error ? undefined : value, isError: value instanceof Error, error: value }; },
-    useMutation: opts => { mutations.push(opts); return { isPending: false, mutate: body => opts.mutationFn(body).then(v => opts.onSuccess?.(v)).catch(e => opts.onError?.(e)) }; },
-    ROUTES_AREA: 'routes', SIDEBAR_NAV_AREA: 'nav', STATUSBAR_AREAS: { right: 'right' }, PALETTE_AREA: 'palette' };
-  const rest = (path, opts) => { calls.push([path, opts]); return typeof responses[path] === 'function' ? responses[path](opts) : Promise.resolve(responses[path] || {}); };
+    useQuery: qopts => { queries.push(qopts); const value = responses[qopts.queryKey[1]]; return { data: value instanceof Error ? undefined : value, isError: value instanceof Error, error: value }; },
+    useMutation: mopts => { mutations.push(mopts); return { isPending: false, mutate: body => mopts.mutationFn(body).then(v => mopts.onSuccess?.(v)).catch(e => mopts.onError?.(e)) }; },
+    ROUTES_AREA: 'routes', SIDEBAR_NAV_AREA: 'nav', STATUSBAR_AREAS: { right: 'right' }, PALETTE_AREA: 'palette',
+    ...(opts.captureGatewayFileDownload ? { captureGatewayFileDownload: opts.captureGatewayFileDownload } : {}) };
+  const rest = (path, ropts) => { calls.push([path, ropts]); const key = Object.prototype.hasOwnProperty.call(responses, path) ? path : Object.keys(responses).find(k => k.endsWith('*') && path.startsWith(k.slice(0, -1))); const val = key ? responses[key] : undefined; return typeof val === 'function' ? val(ropts, path) : Promise.resolve(val || {}); };
   const context = createContext({ URLSearchParams, Intl, Date, document: undefined });
   const modules = {
     '@hermes/plugin-sdk': sdk,
@@ -26,15 +27,17 @@ function harness(responses = {}) {
   };
   const mod = new SourceTextModule(source, { context });
   const imports = new Map();
+  let pluginMeta = null;
   async function load() {
     await mod.link(name => { if (!imports.has(name)) { const values = modules[name]; assert.ok(values, name); imports.set(name, new SyntheticModule(Object.keys(values), function () { for (const [k,v] of Object.entries(values)) this.setExport(k,v); }, { context })); } return imports.get(name); });
     await mod.evaluate();
+    pluginMeta = mod.namespace.default;
     const contributions = [];
-    mod.namespace.default.register({ rest, registerMany: x => contributions.push(...x) });
+    mod.namespace.default.register({ rest, registerMany: x => contributions.push(...x), ...(opts.os ? { os: opts.os } : {}) });
     return contributions;
   }
   activeRender = renderComponent;
-  return { load, calls, queries, mutations, navigations, render: renderComponent, setScope: (c,p) => { connection=c; profile=p; } };
+  return { load, calls, queries, mutations, navigations, render: renderComponent, getPlugin: () => pluginMeta, setScope: (c,p) => { connection=c; profile=p; } };
 }
 function render(node) { return activeRender(node); }
 function nodes(node) { node = render(node); if (Array.isArray(node)) return node.flatMap(nodes); if (!node || typeof node !== 'object') return []; return [node, ...nodes(node.props?.children)]; }
@@ -58,16 +61,19 @@ test('selection picker only opens on request and submits exact scope atomically'
   const c = await h.load(); const page = c.find(x => x.area === 'routes').render();
   button(page, 'Cost & Tokens').props.onClick();
   let tree = c.find(x => x.area === 'routes').render();
-  button(tree, 'Pricing & filters').props.onClick();
-  tree = c.find(x => x.area === 'routes').render();
   assert.equal(h.calls.filter(c => c[0] === '/analytics/profiles').length, 0);
-  button(tree, 'Choose profiles').props.onClick();
+  const picker = nodes(tree).find(n => n.props['data-profile-picker'] === 'true');
+  assert.ok(picker, 'profile scope dropdown is visible directly in analytics');
+  picker.props.onClick();
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(h.calls.filter(c => c[0] === '/analytics/profiles').length, 1);
   tree = c.find(x => x.area === 'routes').render();
-  button(tree, 'A').props.onClick();
+  const cbA = nodes(tree).find(n => n.props['data-choose-profile'] === 'A');
+  assert.ok(cbA, 'lists profile A checkbox inside dropdown');
+  cbA.props.onChange();
+  assert.equal(h.calls.filter(c => c[0] === '/analytics/config').length, 0, 'selecting subset does not post before Apply');
   tree = c.find(x => x.area === 'routes').render();
-  button(tree, 'Save profile scope').props.onClick();
+  nodes(tree).find(n => n.props['data-apply-profiles'] === 'true').props.onClick();
   assert.deepEqual(JSON.parse(JSON.stringify(h.calls.find(x => x[0] === '/analytics/config')?.[1])), { method: 'POST', body: { include_other_profiles: true, selected_profiles: ['A'] } });
 });
 
@@ -159,7 +165,6 @@ test('failed privacy mutation hides prior totals and offers reload', async () =>
     '/analytics/config': () => Promise.reject(new Error('offline')) });
   const c = await h.load(); const route = () => c.find(x => x.area === 'routes').render();
   button(route(), 'Cost & Tokens').props.onClick();
-  button(route(), 'Pricing & filters').props.onClick();
   button(route(), 'Shared (on)').props.onClick();
   await new Promise(resolve => setImmediate(resolve));
   const tree = route();
@@ -176,4 +181,205 @@ test('404 on connected server offers retry instead of suggesting a laptop instal
   button(route(), 'Retry').props.onClick();
   assert.equal(h.calls.at(-1)[0], 'invalidate');
   assert.doesNotMatch(text(route()), /restart it/);
+});
+
+test('Market shares exact .al-* CSS with Full, uses no document/alc-* or standalone routing endpoints', async () => {
+  const fullSource = await readFile(new URL('../desktop/plugin.js', import.meta.url), 'utf8');
+  const extract = (src, name) => {
+    const s = src.indexOf('/* === SHARED_AL_CSS_START === */');
+    const e = src.indexOf('/* === SHARED_AL_CSS_END === */');
+    assert.ok(s >= 0 && e > s, `missing CSS markers in ${name}`);
+    return src.slice(s, e);
+  };
+  const sharedCss = extract(source, 'catalog');
+  assert.equal(sharedCss, extract(fullSource, 'full'), 'shared .al-* CSS must match Full verbatim');
+  assert.doesNotMatch(sharedCss, /#1c1c1e/i, 'dropdown panel must not hardcode dark fallback background');
+  assert.match(sharedCss, /\.al-dd-panel\{[^}]*background:var\(--ui-bg-elevated,var\(--card,var\(--ui-bg-primary,Canvas\)\)\);color:var\(--ui-text-primary,var\(--foreground,CanvasText\)\)/, 'dropdown panel pairs Canvas background and CanvasText foreground fallbacks');
+  assert.doesNotMatch(source, /\balc-/, 'no legacy alc-* styles remain in Market');
+  assert.doesNotMatch(source, /\b(document|navigator|Blob|Buffer|process|atob|btoa|globalThis|URL\.createObjectURL)\b|\bwindow\.(location|open|document|localStorage|sessionStorage|fetch|addEventListener)\b|\bfetch\s*\(/, 'no browser-only or Node-only globals in Market');
+  assert.doesNotMatch(source, /host\.downloadFile|host\.saveFile|ctx\.download|copyText/, 'no guessed download or copy APIs in Market');
+  assert.doesNotMatch(source, /\/session-binding|COMPOSER_AREAS|SESSION_ROW_AREAS/, 'Market keeps catalog SDK contract only');
+});
+
+test('Market Limits display filter dropdown filters provider cards and account rows without changing routing', async () => {
+  const h = harness({
+    status: {
+      edition: 'catalog',
+      plugin_version: '5.1.0',
+      providers: [
+        { provider: 'openai-codex', display_name: 'OpenAI Codex', account_count: 2, strategy: 'fill_first', has_pool: true,
+          accounts: [{ id: 'codex-1', label: 'Primary Codex', last_status: 'ok' }, { id: 'codex-2', label: 'Backup Codex', last_status: 'ok' }] },
+        { provider: 'anthropic', display_name: 'Anthropic', account_count: 1, strategy: 'fill_first', has_pool: true,
+          accounts: [{ id: 'cl-1', label: 'Claude Pro', last_status: 'ok' }] },
+      ],
+    },
+  });
+  const c = await h.load();
+  const route = () => c.find(x => x.area === 'routes').render();
+  let tree = route();
+  nodes(tree).find(n => n.props['data-limits-filter-dropdown'] === 'true').props.onClick();
+  tree = route();
+  nodes(tree).find(n => n.props['data-limits-filter-option'] === 'account::openai-codex::codex-1').props.onClick();
+  tree = route();
+  assert.match(text(tree), /Primary Codex/);
+  assert.doesNotMatch(text(tree), /Backup Codex/);
+  assert.doesNotMatch(text(tree), /Claude Pro/);
+  assert.equal(h.calls.filter(x => x[0] === '/strategy' || x[0] === '/pool/ratio').length, 0);
+});
+
+test('Market Analytics account dropdown queries account+provider+source=hermes, blocks cross-profile, and handles unavailable attribution', async () => {
+  const responses = {
+    'analytics-config': { active_profile: 'default', capabilities: { profile_selection: true }, config: { include_other_profiles: false, selected_profiles: [], share_usage: true } },
+    'analytics-accounts': { active_profile: 'default', accounts: [{ id: 'acct-opaque-7', label: 'Main Sub', provider: 'openai-codex', provider_label: 'OpenAI Codex' }] },
+    analytics: { totals: { cost_usd: 55, total_tokens: 500000 }, buckets: [], by_provider: [{ id: 'openai-codex', label: 'OpenAI Codex', cost_usd: 55, total_tokens: 500000, turns: 10 }] },
+  };
+  const h = harness(responses);
+  const c = await h.load();
+  const route = () => c.find(x => x.area === 'routes').render();
+  button(route(), 'Cost & Tokens').props.onClick();
+  nodes(route()).find(n => n.props['data-analytics-account-dropdown'] === 'true').props.onClick();
+  nodes(route()).find(n => n.props['data-analytics-account-option'] === 'openai-codex::acct-opaque-7').props.onClick();
+  nodes(route());
+  await h.queries.filter(q => q.queryKey[1] === 'analytics').at(-1).queryFn();
+  const url = h.calls.at(-1)[0];
+  assert.match(url, /account=acct-opaque-7/);
+  assert.match(url, /provider=openai-codex/);
+  assert.match(url, /source=hermes/);
+
+  // Older gateway omitting account_attribution MUST block provider totals from appearing as account usage
+  let tree = route();
+  assert.ok(nodes(tree).find(n => n.props['data-account-attribution-unavailable'] === 'true'));
+  assert.doesNotMatch(text(tree), /\$55\.00/, 'must not leak provider totals when account_attribution is missing');
+  assert.equal(nodes(tree).find(n => n.props['data-analytics-export'] === 'csv').props.disabled, true);
+
+  // Explicit unavailable attribution hides totals and renders actionable fallback
+  responses.analytics = { account_attribution: 'unavailable', totals: { cost_usd: 888, total_tokens: 999999 }, buckets: [] };
+  tree = route();
+  assert.ok(nodes(tree).find(n => n.props['data-account-attribution-unavailable'] === 'true'));
+  assert.doesNotMatch(text(tree), /\$888\.00/);
+
+  // Only explicit account_attribution === 'observed' renders account costs
+  responses.analytics = { account_attribution: 'observed', totals: { cost_usd: 33.5, total_tokens: 120000 }, buckets: [] };
+  tree = route();
+  assert.equal(nodes(tree).find(n => n.props['data-account-attribution-unavailable'] === 'true'), undefined);
+  assert.match(text(tree), /\$33\.50/);
+
+  // Cross-profile scope disables individual account options
+  responses['analytics-config'] = { active_profile: 'default', capabilities: { profile_selection: true }, config: { include_other_profiles: true, selected_profiles: ['work'], share_usage: true } };
+  nodes(route()).find(n => n.props['data-analytics-account-dropdown'] === 'true').props.onClick();
+  tree = route();
+  assert.ok(nodes(tree).find(n => n.props['data-account-filter-disabled-note'] === 'true'));
+  assert.equal(nodes(tree).find(n => n.props['data-analytics-account-option'] === 'openai-codex::acct-opaque-7'), undefined);
+});
+
+test('Market Analytics renders insights, saves budget_usd, and supports GET fallback export with explicit ctx.os.writeClipboard', async () => {
+  const clipboard = [];
+  const h = harness({
+    'analytics-config': { active_profile: 'default', config: { include_other_profiles: false, budget_usd: 50 }, all_sources: [] },
+    analytics: {
+      totals: { cost_usd: 75, total_tokens: 1_200_000, turns: 12 },
+      buckets: [],
+      insights: {
+        previous: { start_date: '2026-10-01', end_date: '2026-10-30', total_tokens: 800_000, cost_usd: 50, retention_clipped: false },
+        forecast_30d_usd: 90,
+        budget_usd: 50,
+        budget_alert: 'exceeded',
+        by_profile: [{ profile: 'default', total_tokens: 1_200_000, cost_usd: 75 }],
+      },
+    },
+    '/analytics/export?*': (_opts, path) => path.includes('format=csv')
+      ? { filename: 'report.csv', mime: 'text/csv', base64: 'YSxiCjEsMg==' }
+      : { filename: 'report.xlsx', mime: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', base64: 'UEsDBAo=' },
+  }, { os: { writeClipboard: v => clipboard.push(v) } });
+  const c = await h.load();
+  assert.equal(h.getPlugin().version, '5.2.0');
+  assert.equal(c.length, 4, 'Market registers only routes, nav, palette, statusBar (no chat pin)');
+  const route = () => c.find(x => x.area === 'routes').render();
+  button(route(), 'Cost & Tokens').props.onClick();
+  let tree = route();
+  assert.ok(nodes(tree).find(n => n.props['data-budget-alert'] === 'exceeded'));
+  assert.match(text(nodes(tree).find(n => n.props['data-insights-forecast'] === 'true')), /\$90\.00/);
+  assert.match(text(nodes(tree).find(n => n.props['data-insights-by-profile'] === 'true')), /Hermes only/);
+
+  // Export CSV via GET never auto-copies and offers explicit ctx.os.writeClipboard
+  await nodes(tree).find(n => n.props['data-analytics-export'] === 'csv').props.onClick();
+  assert.equal(h.calls.at(-1)[1].method, 'GET');
+  assert.match(h.calls.at(-1)[0], /^\/analytics\/export\?.*format=csv/);
+  assert.equal(clipboard.length, 0, 'never auto-copies');
+  tree = route();
+  assert.equal(nodes(tree).find(n => n.props['data-export-preview'] === 'csv')?.props.value, 'a,b\n1,2');
+  nodes(tree).find(n => n.props['data-export-copy'] === 'true').props.onClick();
+  assert.deepEqual(clipboard, ['a,b\n1,2']);
+
+  // Save budget_usd
+  button(tree, 'Pricing & filters').props.onClick();
+  tree = route();
+  nodes(tree).find(n => n.props['data-budget-input'] === 'true').props.onChange({ target: { value: '120' } });
+  tree = route();
+  nodes(tree).find(n => n.props['data-save-budget'] === 'true').props.onClick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(JSON.parse(JSON.stringify(h.calls.find(x => x[0] === '/analytics/config')[1])), { method: 'POST', body: { budget_usd: 120 } });
+});
+
+test('Market captureGatewayFileDownload captures before REST, posts empty body, invokes action without path/saved claim, and drops stale filter exports', async () => {
+  const events = [];
+  let release;
+  const h = harness({
+    'analytics-config': { active_profile: 'default', config: { include_other_profiles: false } },
+    analytics: { totals: { cost_usd: 15, total_tokens: 1000 }, buckets: [] },
+    '/analytics/export?*': (opts, path) => {
+      events.push(['rest', opts.method, path, opts.body]);
+      if (release === 'defer') return new Promise(r => { release = r; });
+      return Promise.resolve({ stored_path: '/srv/private/exports/file.xlsx', filename: 'market-30d.xlsx' });
+    },
+  }, {
+    captureGatewayFileDownload: () => {
+      events.push('captured');
+      return async (storedPath, filename) => { events.push(['download', storedPath, filename]); };
+    },
+  });
+  const c = await h.load();
+  const route = () => c.find(x => x.area === 'routes').render();
+  button(route(), 'Cost & Tokens').props.onClick();
+  await nodes(route()).find(n => n.props['data-analytics-export'] === 'xlsx').props.onClick();
+  assert.equal(events[0], 'captured');
+  assert.equal(events[1][0], 'rest');
+  assert.equal(events[1][1], 'POST');
+  assert.match(events[1][2], /^\/analytics\/export\?.*format=xlsx/);
+  assert.deepEqual({ ...events[1][3] }, {});
+  assert.deepEqual(events[2], ['download', '/srv/private/exports/file.xlsx', 'market-30d.xlsx']);
+  const pageText = text(route());
+  assert.doesNotMatch(pageText, /\/srv\/private\/exports|file\.xlsx/, 'never retains or shows stored_path');
+  assert.doesNotMatch(pageText, /Exported market-30d\.xlsx/, 'never claims saved');
+
+  // Filter change while export in-flight discards stale result
+  events.length = 0;
+  release = 'defer';
+  const inflight = nodes(route()).find(n => n.props['data-analytics-export'] === 'csv').props.onClick();
+  await new Promise(resolve => setImmediate(resolve));
+  button(route(), '7d').props.onClick();
+  nodes(route());
+  release({ stored_path: '/srv/stale.csv', filename: 'stale.csv' });
+  await inflight;
+  assert.equal(events.filter(e => Array.isArray(e) && e[0] === 'download').length, 0);
+});
+
+test('Market Limits shows linear pace estimate only when window.estimated_limit_at is before resets_at', async () => {
+  const nowMs = Date.now();
+  const soon = new Date(nowMs + 75 * 60e3).toISOString();
+  const reset = new Date(nowMs + 180 * 60e3).toISOString();
+  const afterReset = new Date(nowMs + 240 * 60e3).toISOString();
+  const h = harness({
+    status: { edition: 'catalog', plugin_version: '5.2.0', providers: [{ provider: 'openai-codex', account_count: 1, accounts: [], has_pool: true }] },
+    usage: { providers: [{ provider: 'openai-codex', windows: [
+      { label: '5h', used_percent: 65, resets_at: reset, estimated_limit_at: soon },
+      { label: 'Weekly', used_percent: 15, resets_at: reset, estimated_limit_at: afterReset },
+    ] }] },
+  });
+  const c = await h.load();
+  const tree = c.find(x => x.area === 'routes').render();
+  const paceNodes = nodes(tree).filter(n => n.props['data-estimated-limit-at']);
+  assert.equal(paceNodes.length, 1);
+  assert.equal(paceNodes[0].props['data-estimated-limit-at'], soon);
+  assert.match(text(paceNodes[0]), /Linear pace est\.: limit in 1h 15m/);
 });

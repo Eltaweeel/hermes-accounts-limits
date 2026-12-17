@@ -17,10 +17,11 @@ const status = (extra = {}) => ({ profile: 'default', mode: 'pool_ab', strategy:
     {key:'B', id:'public-b', label:'Account B', status:'cooldown', unexpected:false, cooldown_until:'2026-11-13T00:00:00Z'}
   ], warnings: [], effect: 'New credential selections only; existing requests are not rebound.', ...extra });
 const flush = () => new Promise(resolve => setImmediate(resolve));
-async function load({routes, routePromise, waitRoutes=true} = {}) {
+async function load({routes, routePromise, waitRoutes=true, captureGatewayFileDownload, os} = {}) {
   const source = await readFile(new URL('../desktop/plugin.js', import.meta.url), 'utf8');
   const calls = [], registrations = [], disposers = [], queries = [], mutations = [], invalidations = [];
   const host = {state:{profile:atom('default'),connectionId:atom('vps'),gateway:atom('open'),
+    focusedSessionOwner:atom(null),
     focusedSessionId:atom('rt-sess-1'),focusedStoredSessionId:atom('stored-sess-1'),model:atom('gpt-6.2-sol')},
     profileRoutes: async () => routePromise ? await routePromise : routes ?? [{profile:'default',targetProfile:'default',connectionId:'vps'}],
     navigate: path => calls.push(['navigate',path])};
@@ -30,9 +31,12 @@ async function load({routes, routePromise, waitRoutes=true} = {}) {
   let accountsResult = {data:undefined,isError:false,isFetching:false};
   let analyticsSummaryResult = {data:undefined,isError:false,isLoading:false,isFetching:false};
   let analyticsConfigResult = {data:undefined,isError:false,isLoading:false,isFetching:false};
+  let analyticsAccountsResult = {data:undefined,isError:false,isLoading:false,isFetching:false};
   const cache = new Map();
+  const removals = [];
   const client = {getQueryData: key => key.at(-1)==='status' ? queryResult.data : cache.get(JSON.stringify(key)) ?? usageResult.data,
     setQueryData: (key, update) => {const id=JSON.stringify(key); cache.set(id,typeof update==='function'?update(cache.get(id) ?? usageResult.data):update);},
+    removeQueries: x => {removals.push(x);},
     invalidateQueries: x => {invalidations.push(x); return Promise.resolve();}};
   const element = (type, props, key) => ({type,props:props ?? {},key});
   const DropdownMenu = ({ open, onOpenChange, children }) => ({
@@ -48,14 +52,15 @@ async function load({routes, routePromise, waitRoutes=true} = {}) {
   const DropdownMenuSeparator = props => ({ type: 'hr', props: { role: 'separator', ...props } });
   const sdk = {host, atom, useValue: x => x.get(), useQueryClient: () => client,
     DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator,
-    useQuery: options => {queries.push(options); const key=options.queryKey; if (key.includes('analytics-summary')) return analyticsSummaryResult; if (key.includes('analytics-config')) return analyticsConfigResult; if(key.includes('analytics-profiles')) return options.enabled ? {data:{active_profile:'default',profiles:['default','work','dev']}} : {}; const kind=key.at(-1); return kind === 'usage'
+    useQuery: options => {queries.push(options); const key=options.queryKey; if (key.includes('analytics-summary')) return analyticsSummaryResult; if (key.includes('analytics-config')) return analyticsConfigResult; if (key.includes('analytics-accounts')) return analyticsAccountsResult; if(key.includes('analytics-profiles')) return options.enabled ? {data:{active_profile:'default',profiles:['default','work','dev']}} : {}; const kind=key.at(-1); return kind === 'usage'
       ? usageResult : kind === 'agy' ? agyResult : kind === 'accounts' ? accountsResult : queryResult;},
     useMutation: options => {mutations.push(options); return {isPending:false,mutate: async variables => {
       try {const result = await options.mutationFn(variables); await options.onSuccess?.(result,variables);}
       catch(error) {await options.onError?.(error,variables);}
       finally {await options.onSettled?.(undefined,undefined,variables);}
     }};}, ROUTES_AREA:'routes',SIDEBAR_NAV_AREA:'sidebar.nav',STATUSBAR_AREAS:{right:'statusBar.right'},PALETTE_AREA:'palette',
-    COMPOSER_AREAS:{actions:'composer.actions'},SESSION_ROW_AREAS:{trailing:'sessionRow.trailing'}};
+    COMPOSER_AREAS:{actions:'composer.actions'},SESSION_ROW_AREAS:{trailing:'sessionRow.trailing'},
+    ...(captureGatewayFileDownload ? {captureGatewayFileDownload} : {})};
   const hookStore = new Map();
   let activeKey = 'root';
   let hookCursor = 0;
@@ -83,7 +88,8 @@ async function load({routes, routePromise, waitRoutes=true} = {}) {
     return new vm.SyntheticModule(Object.keys(modules[spec]),function(){for(const [k,v] of Object.entries(modules[spec]))this.setExport(k,v);},{context});});
   await mod.evaluate();
   const ctx = {registerMany: entries => registrations.push(...entries),register: entry => registrations.push(entry),
-    onDispose: fn => disposers.push(fn),rest: async (...args) => {calls.push(args); return status({revision:'r2'});}};
+    onDispose: fn => disposers.push(fn),rest: async (...args) => {calls.push(args); return status({revision:'r2'});},
+    ...(os ? {os} : {})};
   mod.namespace.default.register(ctx);
   if(waitRoutes) await flush();
   function expand(node, path = 'root') {if(Array.isArray(node))return node.flatMap((c,idx)=>expand(c,`${path}[${idx}]`)); if(!node || typeof node!=='object')return node;
@@ -96,8 +102,8 @@ async function load({routes, routePromise, waitRoutes=true} = {}) {
     const fn = reg.render ?? reg.data?.render;
     return expand(fn(props), `area:${area}`);
   };
-  return {api:mod.namespace,host,ctx,calls,registrations,queries,mutations,invalidations,render,disposers,
-    client,cache,setStatus: value => {queryResult = value;}, setUsage: value => {usageResult = value;}, setAgy: value => {agyResult = value;}, setAccounts: value => {accountsResult = value;}, setAnalyticsSummary: value => {analyticsSummaryResult = value;}, setAnalyticsConfig: value => {analyticsConfigResult = value;}};
+  return {api:mod.namespace,host,ctx,calls,registrations,queries,mutations,invalidations,removals,render,disposers,
+    client,cache,setStatus: value => {queryResult = value;}, setUsage: value => {usageResult = value;}, setAgy: value => {agyResult = value;}, setAccounts: value => {accountsResult = value;}, setAnalyticsSummary: value => {analyticsSummaryResult = value;}, setAnalyticsConfig: value => {analyticsConfigResult = value;}, setAnalyticsAccounts: value => {analyticsAccountsResult = value;}};
 }
 function nodes(tree) {if(Array.isArray(tree))return tree.flatMap(nodes); if(!tree || typeof tree!=='object')return [];
   return [tree,...nodes(tree.props?.children)];}
@@ -807,4 +813,273 @@ test('Full: pick an exact profile without first enabling all; revoke sharing ind
   assert.deepEqual(JSON.parse(JSON.stringify(h.calls[0][1].body)),{include_other_profiles:true,selected_profiles:['work']});
   el('data-share-usage').props.onChange(); await flush();
   assert.deepEqual({...h.calls[1][1].body},{share_usage:false});
+});
+
+test('Full: focusedSessionOwner overrides local shell for remote VPS and fences stale writes', async () => {
+  const h = await load({ routes: [
+    { profile: 'default', targetProfile: 'default', connectionId: 'local' },
+    { profile: 'default', targetProfile: 'default', connectionId: 'vps' }
+  ] });
+  h.host.state.connectionId.set('local');
+  h.host.state.profile.set('default');
+  h.host.state.focusedSessionOwner.set({ connectionId: 'vps', profile: 'default' });
+  await flush();
+  const tree = h.render('routes');
+  assert.match(text(tree), /Connection: vps/);
+  const statusQ = [...h.queries].reverse().find(q => q.queryKey.at(-1) === 'status');
+  assert.ok(statusQ.queryKey.includes('vps'));
+  // Switching focusedSessionOwner away fences a button captured for vps
+  const btn = nodes(tree).find(n => n.props['data-mode']);
+  h.host.state.focusedSessionOwner.set(null);
+  await flush();
+  await btn.props.onClick();
+  assert.equal(h.calls.length, 0);
+});
+
+test('Full: Limits display filter dropdown filters cards by provider or individual account without altering routing', async () => {
+  const h = await load();
+  h.setAgy({ data: agyStatus(), isError: false });
+  let tree = h.render('routes');
+  const dd = nodes(tree).find(n => n.props['data-limits-filter-dropdown'] === 'true');
+  assert.ok(dd, 'renders limits display filter dropdown');
+  dd.props.onClick();
+  tree = h.render('routes');
+  const optA = nodes(tree).find(n => n.props['data-limits-filter-option'] === 'account::openai-codex::A');
+  assert.ok(optA, 'lists individual Codex account A in limits dropdown');
+  optA.props.onClick();
+  tree = h.render('routes');
+  assert.match(text(tree), /public-a/);
+  assert.doesNotMatch(text(tree), /public-b/);
+  assert.doesNotMatch(text(tree), /Live account: Antigravity/);
+  assert.equal(h.calls.length, 0, 'display filter triggers zero routing REST calls');
+  // Reset back to All restores all cards
+  nodes(tree).find(n => n.props['data-limits-filter-reset'] === 'true').props.onClick();
+  tree = h.render('routes');
+  assert.match(text(tree), /public-b/);
+});
+
+test('Full: Analytics account dropdown passes account+provider+source=hermes, clears on All, and disables across profiles', async () => {
+  const h = await load();
+  h.setAnalyticsConfig({ data: { active_profile: 'default', capabilities: { profile_selection: true }, config: { include_other_profiles: false, selected_profiles: [], share_usage: true } } });
+  h.setAnalyticsAccounts({ data: { active_profile: 'default', accounts: [
+    { id: 'opaque-codex-1', label: 'Work Codex', provider: 'openai-codex', provider_label: 'OpenAI Codex' }
+  ] }, isError: false });
+  const baseSummary = { window: '30d', time_zone: 'UTC', retention_days: 92, totals: { cost_usd: 42, total_tokens: 1000, input_tokens: 500, cached_input_tokens: 0, output_tokens: 500, turns: 5 }, buckets: [], by_source: [], by_provider: [{ id: 'openai-codex', label: 'OpenAI Codex', cost_usd: 42, total_tokens: 1000, turns: 5 }], by_model: [], unpriced_models: [] };
+  h.setAnalyticsSummary({ data: baseSummary, isError: false, isLoading: false, isFetching: false });
+
+  nodes(h.render('routes')).find(n => n.props['data-view-tab'] === 'analytics').props.onClick();
+  let tree = h.render('routes');
+  nodes(tree).find(n => n.props['data-analytics-account-dropdown'] === 'true').props.onClick();
+  tree = h.render('routes');
+  const accOpt = nodes(tree).find(n => n.props['data-analytics-account-option'] === 'openai-codex::opaque-codex-1');
+  assert.ok(accOpt, 'lists individual account option');
+  accOpt.props.onClick();
+  h.render('routes');
+  const accQ = [...h.queries].reverse().find(q => q.queryKey.includes('analytics-summary'));
+  h.ctx.rest = async (path, opts) => { h.calls.push([path, opts]); return baseSummary; };
+  await accQ.queryFn();
+  const reqUrl = h.calls.at(-1)[0];
+  assert.match(reqUrl, /account=opaque-codex-1/);
+  assert.match(reqUrl, /provider=openai-codex/);
+  assert.match(reqUrl, /source=hermes/);
+
+  // Selecting All clears account, provider, and source
+  nodes(h.render('routes')).find(n => n.props['data-analytics-account-dropdown'] === 'true').props.onClick();
+  nodes(h.render('routes')).find(n => n.props['data-analytics-account-option'] === 'all').props.onClick();
+  h.render('routes');
+  const allQ = [...h.queries].reverse().find(q => q.queryKey.includes('analytics-summary'));
+  await allQ.queryFn();
+  const allUrl = h.calls.at(-1)[0];
+  assert.doesNotMatch(allUrl, /account=|provider=|source=/);
+
+  // Switching to cross-profile disables individual account selection while keeping provider filter
+  h.setAnalyticsConfig({ data: { active_profile: 'default', capabilities: { profile_selection: true }, config: { include_other_profiles: true, selected_profiles: ['work'], share_usage: true } } });
+  nodes(h.render('routes')).find(n => n.props['data-analytics-account-dropdown'] === 'true').props.onClick();
+  tree = h.render('routes');
+  assert.ok(nodes(tree).find(n => n.props['data-account-filter-disabled-note'] === 'true'));
+  assert.equal(nodes(tree).find(n => n.props['data-analytics-account-option'] === 'openai-codex::opaque-codex-1'), undefined);
+  assert.ok(nodes(tree).find(n => n.props['data-analytics-account-option'] === 'provider::openai-codex'), 'provider-only filter stays available');
+});
+
+test('Full: only account_attribution===observed shows account costs; older gateway/unavailable blocks provider leakage', async () => {
+  const h = await load();
+  h.setAnalyticsConfig({ data: { active_profile: 'default', config: { include_other_profiles: false } } });
+  h.setAnalyticsAccounts({ data: { active_profile: 'default', accounts: [{ id: 'acc-1', label: 'Primary A', provider: 'openai-codex', provider_label: 'OpenAI Codex' }] } });
+  // 1) Older gateway omits account_attribution completely -> must NOT display provider totals
+  h.setAnalyticsSummary({ data: { window: '30d', time_zone: 'UTC', totals: { cost_usd: 999, total_tokens: 999999 }, buckets: [] } });
+  nodes(h.render('routes')).find(n => n.props['data-view-tab'] === 'analytics').props.onClick();
+  nodes(h.render('routes')).find(n => n.props['data-analytics-account-dropdown'] === 'true').props.onClick();
+  nodes(h.render('routes')).find(n => n.props['data-analytics-account-option'] === 'openai-codex::acc-1').props.onClick();
+  let tree = h.render('routes');
+  assert.ok(nodes(tree).find(n => n.props['data-account-attribution-unavailable'] === 'true'));
+  assert.doesNotMatch(text(tree), /\$999\.00/, 'older gateway without account_attribution must not leak provider totals');
+  assert.equal(nodes(tree).find(n => n.props['data-analytics-export'] === 'csv').props.disabled, true);
+  // 2) Explicit account_attribution === 'unavailable' also blocks
+  h.setAnalyticsSummary({ data: { window: '30d', time_zone: 'UTC', account_attribution: 'unavailable', totals: { cost_usd: 888, total_tokens: 888888 }, buckets: [] } });
+  tree = h.render('routes');
+  assert.ok(nodes(tree).find(n => n.props['data-account-attribution-unavailable'] === 'true'));
+  assert.doesNotMatch(text(tree), /\$888\.00/);
+  assert.ok(nodes(tree).find(n => n.props['data-fallback-provider-view'] === 'true'));
+  // 3) Explicit account_attribution === 'observed' displays account costs & enables export
+  h.setAnalyticsSummary({ data: { window: '30d', time_zone: 'UTC', account_attribution: 'observed', totals: { cost_usd: 42.5, total_tokens: 12000 }, buckets: [] } });
+  tree = h.render('routes');
+  assert.equal(nodes(tree).find(n => n.props['data-account-attribution-unavailable'] === 'true'), undefined);
+  assert.match(text(tree), /\$42\.50/);
+  assert.equal(nodes(tree).find(n => n.props['data-analytics-export'] === 'csv').props.disabled, false);
+});
+
+test('Full: Analytics renders insights, saves budget_usd, and supports GET fallback export with explicit ctx.os.writeClipboard only', async () => {
+  const clipboard = [];
+  const h = await load({ os: { writeClipboard: text => clipboard.push(text) } });
+  assert.equal(h.api.default.version, '5.2.0');
+  h.setAnalyticsConfig({ data: { active_profile: 'default', config: { retention_days: 92, budget_usd: 100, enabled_sources: {}, model_aliases: {}, custom_pricing: {}, model_filter: { mode: 'all', models: [] } }, sources: {}, retention_presets: [30, 92] } });
+  h.setAnalyticsSummary({ data: {
+    window: '30d', time_zone: 'UTC', retention_days: 92,
+    totals: { cost_usd: 150, total_tokens: 2_000_000, input_tokens: 1_000_000, cached_input_tokens: 500_000, output_tokens: 500_000, cache_hit_rate: 33.3, turns: 25 },
+    buckets: [], by_source: [], by_provider: [], by_model: [], unpriced_models: [],
+    insights: {
+      previous: { start_date: '2026-10-16', end_date: '2026-11-14', total_tokens: 1_000_000, cost_usd: 100, retention_clipped: true },
+      forecast_30d_usd: 185.5,
+      budget_usd: 100,
+      budget_alert: 'exceeded',
+      by_profile: [{ profile: 'default', total_tokens: 1_500_000, cost_usd: 120 }, { profile: 'work', total_tokens: 500_000, cost_usd: 30 }]
+    }
+  } });
+  nodes(h.render('routes')).find(n => n.props['data-view-tab'] === 'analytics').props.onClick();
+  let tree = h.render('routes');
+  assert.ok(nodes(tree).find(n => n.props['data-budget-alert'] === 'exceeded'));
+  assert.match(text(nodes(tree).find(n => n.props['data-insights-previous'] === 'true')), /retention clipped/);
+  assert.match(text(nodes(tree).find(n => n.props['data-insights-forecast'] === 'true')), /\$185\.50/);
+  assert.match(text(nodes(tree).find(n => n.props['data-insights-by-profile'] === 'true')), /Hermes only/);
+  assert.match(text(nodes(tree).find(n => n.props['data-insights-by-profile'] === 'true')), /work/);
+
+  // Save budget_usd via POST /analytics/config
+  nodes(tree).find(n => n.props['data-analytics-settings-toggle'] === 'true').props.onClick();
+  tree = h.render('routes');
+  nodes(tree).find(n => n.props['data-budget-input'] === 'true').props.onChange({ target: { value: '250' } });
+  tree = h.render('routes');
+  h.ctx.rest = async (path, opts) => { h.calls.push([path, opts]); return { config: { budget_usd: 250 } }; };
+  nodes(tree).find(n => n.props['data-save-budget'] === 'true').props.onClick();
+  await flush();
+  assert.equal(h.calls[0][0], '/analytics/config');
+  assert.deepEqual({ ...h.calls[0][1].body }, { budget_usd: 250 });
+
+  // Export CSV without captureGatewayFileDownload uses GET and never auto-copies
+  h.ctx.rest = async (path, opts) => {
+    h.calls.push([path, opts]);
+    return { filename: 'usage-30d.csv', mime: 'text/csv', base64: 'bW9kZWwsY29zdApncHQtNSwxNTA=' };
+  };
+  await nodes(h.render('routes')).find(n => n.props['data-analytics-export'] === 'csv').props.onClick();
+  assert.equal(h.calls.at(-1)[1].method, 'GET');
+  assert.match(h.calls.at(-1)[0], /^\/analytics\/export\?.*format=csv/);
+  assert.equal(clipboard.length, 0, 'never auto-copies export');
+  tree = h.render('routes');
+  const preview = nodes(tree).find(n => n.props['data-export-preview'] === 'csv');
+  assert.ok(preview, 'renders pure-JS decoded CSV preview');
+  assert.equal(preview.props.value, 'model,cost\ngpt-5,150');
+  // Explicit click calls ctx.os.writeClipboard
+  nodes(tree).find(n => n.props['data-export-copy'] === 'true').props.onClick();
+  assert.deepEqual(clipboard, ['model,cost\ngpt-5,150']);
+  // Changing filter hides stale export preview
+  nodes(tree).find(n => n.props['data-analytics-window'] === '7d').props.onClick();
+  tree = h.render('routes');
+  assert.equal(nodes(tree).find(n => n.props['data-export-ready'] === 'true'), undefined);
+});
+
+test('Full: captureGatewayFileDownload captures before REST, posts empty body, invokes action without claiming saved or showing path, and drops stale filter exports', async () => {
+  const events = [];
+  const captureGatewayFileDownload = () => {
+    events.push('captured');
+    return async (storedPath, filename) => { events.push(['download', storedPath, filename]); };
+  };
+  const h = await load({ captureGatewayFileDownload });
+  h.setAnalyticsSummary({ data: { window: '30d', time_zone: 'UTC', totals: { cost_usd: 10, total_tokens: 100 }, buckets: [] } });
+  nodes(h.render('routes')).find(n => n.props['data-view-tab'] === 'analytics').props.onClick();
+  h.ctx.rest = async (path, opts) => {
+    events.push(['rest', opts.method, path, opts.body]);
+    return { stored_path: '/var/private/exports/secret.xlsx', filename: 'usage-30d.xlsx' };
+  };
+  await nodes(h.render('routes')).find(n => n.props['data-analytics-export'] === 'xlsx').props.onClick();
+  assert.equal(events[0], 'captured', 'captures download handle synchronously before REST');
+  assert.equal(events[1][0], 'rest');
+  assert.equal(events[1][1], 'POST');
+  assert.match(events[1][2], /^\/analytics\/export\?.*format=xlsx/);
+  assert.deepEqual({ ...events[1][3] }, {});
+  assert.deepEqual(events[2], ['download', '/var/private/exports/secret.xlsx', 'usage-30d.xlsx']);
+  const pageText = text(h.render('routes'));
+  assert.doesNotMatch(pageText, /\/var\/private\/exports|secret\.xlsx/, 'never retains or displays stored_path');
+  assert.doesNotMatch(pageText, /Exported usage-30d\.xlsx/, 'never claims saved (host handles toast/dialog)');
+
+  // Changing filter while export is in-flight cancels stale download callback
+  events.length = 0;
+  let release;
+  h.ctx.rest = (path, opts) => { events.push(['rest', opts.method]); return new Promise(r => { release = r; }); };
+  const inFlight = nodes(h.render('routes')).find(n => n.props['data-analytics-export'] === 'csv').props.onClick();
+  await flush();
+  nodes(h.render('routes')).find(n => n.props['data-analytics-window'] === '7d').props.onClick();
+  h.render('routes');
+  release({ stored_path: '/tmp/stale.csv', filename: 'stale.csv' });
+  await inFlight;
+  assert.equal(events.filter(e => Array.isArray(e) && e[0] === 'download').length, 0, 'stale export after filter change is discarded');
+});
+
+test('Full: limits Meter shows linear pace estimate only when window.estimated_limit_at is before resets_at', async () => {
+  const h = await load();
+  const soon = new Date(now + 90 * 60e3).toISOString();
+  const reset = new Date(now + 180 * 60e3).toISOString();
+  const afterReset = new Date(now + 240 * 60e3).toISOString();
+  h.setUsage({ data: { fetched_at: new Date(now).toISOString(), accounts: [
+    { key: 'A', label: 'A', available: true, fetched_at: new Date(now).toISOString(), windows: [
+      { label: '5h', used_percent: 60, resets_at: reset, estimated_limit_at: soon },
+      { label: 'Weekly', used_percent: 20, resets_at: reset, estimated_limit_at: afterReset }
+    ] }
+  ] } });
+  const tree = h.render('routes');
+  const paceNodes = nodes(tree).filter(n => n.props['data-estimated-limit-at']);
+  assert.equal(paceNodes.length, 1, 'shows pace estimate only when before reset');
+  assert.equal(paceNodes[0].props['data-estimated-limit-at'], soon);
+  assert.match(text(paceNodes[0]), /Linear pace est\.: limit in 1h 30m/);
+});
+
+test('Full: per-chat Codex chooser works for both Codex A and B on fresh and existing chats and disables without session ID', async () => {
+  const h = await load();
+  const catalog = {
+    api_version: 4, profile: 'default', pool_ratio: [70, 30],
+    providers: [{
+      provider: 'openai-codex', label: 'OpenAI Codex', mode: 'pool_ab',
+      accounts: [{ key: 'A', label: 'Codex Primary', status: 'ok' }, { key: 'B', label: 'Codex Secondary', status: 'ok' }]
+    }],
+    bindings: {}, runtime: {}
+  };
+  h.setAccounts({ data: catalog, isError: false, isFetching: false });
+  // Fresh chat: focusedSessionId set, focusedStoredSessionId null
+  h.host.state.focusedSessionId.set('rt-fresh-1');
+  h.host.state.focusedStoredSessionId.set(null);
+  let composer = h.render('composer.actions');
+  assert.equal(nodes(composer).find(n => n.props['data-chat-account-select']).props.disabled, false);
+  nodes(composer).find(n => n.props['data-dropdown-root']).props.onOpenChange(true);
+  composer = h.render('composer.actions');
+  const optA = nodes(composer).find(n => n.props['data-chat-account-option'] === 'openai-codex::A');
+  const optB = nodes(composer).find(n => n.props['data-chat-account-option'] === 'openai-codex::B');
+  assert.ok(optA && optB, 'lists both Codex accounts on fresh chat');
+  h.ctx.rest = async (path, opts) => { h.calls.push([path, opts]); return { ok: true }; };
+  await optA.props.onSelect();
+  assert.deepEqual(JSON.parse(JSON.stringify(h.calls[0][1].body)), {
+    session_id: 'rt-fresh-1', stored_session_id: null, provider: 'openai-codex', account: 'A'
+  });
+  await optB.props.onSelect();
+  assert.deepEqual(JSON.parse(JSON.stringify(h.calls[1][1].body)), {
+    session_id: 'rt-fresh-1', stored_session_id: null, provider: 'openai-codex', account: 'B'
+  });
+  // No session ID disables trigger
+  h.host.state.focusedSessionId.set(null);
+  h.host.state.focusedStoredSessionId.set(null);
+  composer = h.render('composer.actions');
+  assert.equal(nodes(composer).find(n => n.props['data-chat-account-select']).props.disabled, true);
+});
+
+test('Full: shipped desktop/plugin.js uses no browser-only or Node-only globals or guessed download APIs', async () => {
+  const source = await readFile(new URL('../desktop/plugin.js', import.meta.url), 'utf8');
+  assert.doesNotMatch(source, /\b(document|navigator|Blob|Buffer|process|atob|btoa|globalThis|URL\.createObjectURL)\b|\bwindow\.(location|open|document|localStorage|sessionStorage|fetch|addEventListener)\b|\bfetch\s*\(/);
+  assert.doesNotMatch(source, /host\.downloadFile|host\.saveFile|ctx\.download|copyText/);
 });
